@@ -78,7 +78,8 @@ long-context quality, capacity or speed.
 - Pascal currently requires `--parallel 1`. This restriction does not implement
   multi-agent scheduling, durable KV snapshots, or pause/resume during prefill.
 
-The CMake target accepts compute capability 6.0 and newer, but P40/6.1 is the
+The CMake target accepts compute capability 6.1 and newer (its integer kernels
+use DP4A, absent on 6.0), but P40/6.1 is the
 only recorded hardware validation for these new paths. Volta, Turing, other
 Pascal cards, Windows and HIP have not been runtime-validated by this change.
 
