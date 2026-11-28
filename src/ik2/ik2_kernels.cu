@@ -12,6 +12,35 @@
 #include <cstring>
 
 namespace ik2::k {
+
+bool tensor_cores_available() {
+    thread_local int cached_device = -1;
+    thread_local bool supported = false;
+    int device = 0;
+    cudaGetDevice(&device);
+    if (device != cached_device) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+        supported = major >= 8;
+        cached_device = device;
+    }
+    return supported;
+}
+
+// One warp per output row. BF16 values are expanded exactly to FP32, never
+// interpreted as FP16, and accumulated on the GPU (no CPU inference fallback).
+__global__ void bf16_simt_kernel(const uint16_t* w, const uint16_t* x, int N, int K, float* y, int ldy) {
+    const int lane = threadIdx.x & 31, row = blockIdx.x * 8 + threadIdx.x / 32, t = blockIdx.y;
+    if (row >= N) return;
+    float sum = 0;
+    for (int k = lane; k < K; k += 32)
+        sum += __uint_as_float((uint32_t)w[(size_t)row*K+k] << 16) * __uint_as_float((uint32_t)x[(size_t)t*K+k] << 16);
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (!lane) y[(size_t)t*ldy+row] = sum;
+}
+void gemm_bf16_simt(const uint16_t* w, const uint16_t* x, int N, int K, int T, float* y, int ldy, cudaStream_t s) {
+    bf16_simt_kernel<<<dim3((N+7)/8,T),256,0,s>>>(w,x,N,K,y,ldy);
+}
 namespace {
 
 void check(const char* what) {
@@ -902,37 +931,79 @@ constexpr int kFaBN = 64, kFaD = 128, kFaLd = kFaD + 8;   // (row pad: conflict-
 constexpr float kLog2e = 1.4426950408889634f;
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+
+#else
+    asm volatile("trap;"); // Tensor-core dispatch is forbidden on Pascal.
+#endif
 }
 __device__ __forceinline__ void ldsm_x4_t(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
     const unsigned a = (unsigned) __cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(a));
+
+#else
+    asm volatile("trap;"); // Tensor-core dispatch is forbidden on Pascal.
+#endif
 }
 __device__ __forceinline__ void ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
     const unsigned a = (unsigned) __cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(a));
+
+#else
+    asm volatile("trap;"); // Tensor-core dispatch is forbidden on Pascal.
+#endif
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
     const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
     const int n = valid ? 16 : 0;   // (0: the 16 bytes zero-filled)
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(a), "l"(src), "r"(n));
+
+#else
+    asm volatile("trap;"); // Tensor-core dispatch is forbidden on Pascal.
+#endif
 }
 __device__ __forceinline__ void cp_async4(void* dst, const void* src, bool valid) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
     const unsigned a = (unsigned) __cvta_generic_to_shared(dst);
     const int n = valid ? 4 : 0;
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(a), "l"(src), "r"(n));
+
+#else
+    asm volatile("trap;"); // Tensor-core dispatch is forbidden on Pascal.
+#endif
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+ asm volatile("cp.async.commit_group;\n" ::);
+#else
+    asm volatile("trap;"); // Tensor-core dispatch is forbidden on Pascal.
+#endif
+}
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+
+#else
+    asm volatile("trap;"); // Tensor-core dispatch is forbidden on Pascal.
+#endif
 }
 
 // one 64-key tile of K and V (rows kt .. kt+63; rows at or past k_end zero-filled) into smem, NT threads
@@ -1342,21 +1413,87 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
 }
 
 // the splits merged with the sink: out [Tq] rows of o_ld, head h at h * D; a block a (query, head), D threads
+template <class Acc>
 __global__ void attn_flash_combine_kernel(const float* __restrict__ o_part, const float2* __restrict__ ml_part,
                                           int n_split, int Tq, int H, const float* __restrict__ sink, float* out,
                                           int o_ld, float v_inv) {
     const int i = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     float m = sink[(size_t) i * H + h] * kLog2e;
     for (int s = 0; s < n_split; ++s) m = fmaxf(m, ml_part[((size_t) s * Tq + i) * H + h].x);
-    float den = exp2f(sink[(size_t) i * H + h] * kLog2e - m), acc = 0.0f;
+    Acc den = exp2f(sink[(size_t) i * H + h] * kLog2e - m), acc = 0;
     for (int s = 0; s < n_split; ++s) {
         const float2 ml = ml_part[((size_t) s * Tq + i) * H + h];
         if (ml.x == -INFINITY) continue;
         const float c = exp2f(ml.x - m);
-        den += ml.y * c;
-        acc += o_part[(((size_t) s * Tq + i) * H + h) * kFaD + d] * c;
+        den += (Acc) ml.y * (Acc) c;
+        acc += (Acc) o_part[(((size_t) s * Tq + i) * H + h) * kFaD + d] * (Acc) c;
     }
     out[(size_t) i * o_ld + (size_t) h * kFaD + d] = acc / den * v_inv;   // (v_inv: an FP8 cache's V scale)
+}
+
+// Pascal FlashAttention: four query rows share a 32-key K/V tile in SRAM.
+// Online softmax keeps scores and output accumulators in registers: no global
+// Tq-by-context score/probability buffers, tensor cores, or asynchronous copies.
+// FP8 bytes are converted once per tile, then reused by all four query warps.
+template <class KV>
+__global__ void attn_flash_pascal_kernel(const uint16_t* q, int q_ld, const KV* kc, const KV* vc,
+    int kv_cap, int H, int Hkv, int Tq, int qpos0, float scale, const float* bias, int extent,
+    int window, int splits, float* part, float2* ml_part, const int* page_table) {
+    __shared__ float ks[32][128], vs[32][128];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int qi = blockIdx.x * 4 + warp, h = blockIdx.y, split = blockIdx.z;
+    const int g = h / (H / Hkv), qp = qpos0 + qi, d = lane * 4;
+    const bool active = qi < Tq;
+    float4 q4 = make_float4(0, 0, 0, 0), o = make_float4(0, 0, 0, 0);
+    if (active) {
+        const uint16_t* row = q + (size_t) qi * q_ld + h * 128 + d;
+        q4 = make_float4(h2f(row[0]), h2f(row[1]), h2f(row[2]), h2f(row[3]));
+    }
+    const int lo = max(0, qpos0 + (int) blockIdx.x * 4 - window + 1);
+    const int hi = min(qpos0 + Tq, qpos0 + (int) blockIdx.x * 4 + 4);
+    const int chunk = (hi - lo + splits - 1) / splits;
+    const int begin = lo + split * chunk, end = min(hi, begin + chunk);
+    float m = -INFINITY, den = 0;
+    for (int tile = begin; tile < end; tile += 32) {
+        const int count = min(32, end - tile);
+        for (int x = tid; x < count * 128; x += 128) {
+            const int j = x / 128, c = x % 128;
+            const int row = kv_row_index(tile + j, kv_cap, page_table);
+            const size_t off = ((size_t) row * Hkv + g) * 128 + c;
+            if constexpr (sizeof(KV) == 1) {
+                ks[j][c] = e4m3fn_to_f32(kc[off]);
+                vs[j][c] = e4m3fn_to_f32(vc[off]);
+            } else {
+                ks[j][c] = h2f(kc[off]);
+                vs[j][c] = h2f(vc[off]);
+            }
+        }
+        __syncthreads();
+        if (active) for (int j = 0; j < count; ++j) {
+            const int dist = qp - (tile + j);
+            if (dist < 0 || dist >= window) continue;
+            float a = q4.x * ks[j][d] + q4.y * ks[j][d+1] +
+                      q4.z * ks[j][d+2] + q4.w * ks[j][d+3];
+            a = wsum(a) * scale;
+            if (bias && dist < extent) a += bias[((size_t) qi * H + h) * extent + dist];
+            a *= kLog2e;
+            const float next = fmaxf(m, a);
+            const float alpha = m == -INFINITY ? 0 : exp2f(m - next), beta = exp2f(a - next);
+            den = den * alpha + beta;
+            o.x = o.x * alpha + vs[j][d] * beta;
+            o.y = o.y * alpha + vs[j][d+1] * beta;
+            o.z = o.z * alpha + vs[j][d+2] * beta;
+            o.w = o.w * alpha + vs[j][d+3] * beta;
+            m = next;
+        }
+        __syncthreads();
+    }
+    if (active) {
+        const size_t row = ((size_t) split * Tq + qi) * H + h;
+        float* dst = part + row * 128 + d;
+        dst[0] = o.x; dst[1] = o.y; dst[2] = o.z; dst[3] = o.w;
+        if (lane == 0) ml_part[row] = make_float2(m, den);
+    }
 }
 
 // ---- one token's attention on the tensor cores (long contexts: the scalar kernels are bound by their arithmetic)
@@ -3622,15 +3759,22 @@ __global__ void attn_combine_kernel(const float* sink, const float* part, int H,
     const float sk = sink[(size_t) qi * H + h];
     float M = sk;
     for (int p = 0; p < P; ++p) M = fmaxf(M, pp[(size_t) p * 130]);
-    float den = expf(sk - M), o = 0.0f;
+    // Pascal's long FP8 contexts need a wider final reduction. Keep the
+    // existing FP32 arithmetic on Ampere and HIP.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    using Acc = double;
+#else
+    using Acc = float;
+#endif
+    Acc den = expf(sk - M), o = 0;
     for (int p = 0; p < P; ++p) {
         const float mp = pp[(size_t) p * 130];
         if (mp == -INFINITY) continue;
-        const float f = expf(mp - M);
-        den += pp[(size_t) p * 130 + 1] * f;
-        o += pp[(size_t) p * 130 + 2 + tid] * f;
+        const Acc f = expf(mp - M);
+        den += (Acc) pp[(size_t) p * 130 + 1] * f;
+        o += (Acc) pp[(size_t) p * 130 + 2 + tid] * f;
     }
-    out[((size_t) qi * H + h) * 128 + tid] = (o / den) * v_inv_scale;
+    out[((size_t) qi * H + h) * 128 + tid] = (float) ((o / den) * v_inv_scale);
 }
 
 template <int WARPS, int ROWS>
@@ -5593,13 +5737,21 @@ void attn_flash_f16(const uint16_t* q16, int q_ld, const uint16_t* kc, const uin
     n_split = std::max(1, std::min<int>(n_split, (int) (scratch_floats / per_split)));
     float* o_part = scratch;
     float2* ml_part = (float2*) (scratch + (size_t) n_split * Tq * H * kFaD);
+    if (!tensor_cores_available()) {
+        attn_flash_pascal_kernel<<<dim3((Tq+3)/4,H,n_split),128,0,s>>>(q16,q_ld,kc,vc,kv_cap,H,KV,Tq,qpos0,
+            qk_scale,bias,extent,window,n_split,o_part,ml_part,page_table);
+        check("attn_flash_pascal_f16");
+        attn_flash_combine_kernel<double><<<dim3(Tq,H),kFaD,0,s>>>(o_part,ml_part,n_split,Tq,H,sink,out,o_ld,1.0f);
+        check("attn_flash_pascal_combine");
+        return;
+    }
     if (fa_wgmma())
         attn_flash_launch<kFaNW, true, uint16_t>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent,
                                                  window, n_split, o_part, ml_part, s, page_table);
     else
         attn_flash_launch<kFaNW, false, uint16_t>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent,
                                                   window, n_split, o_part, ml_part, s, page_table);
-    attn_flash_combine_kernel<<<dim3((unsigned) Tq, (unsigned) H), kFaD, 0, s>>>(o_part, ml_part, n_split, Tq, H, sink,
+    attn_flash_combine_kernel<float><<<dim3((unsigned) Tq, (unsigned) H), kFaD, 0, s>>>(o_part, ml_part, n_split, Tq, H, sink,
                                                                                  out, o_ld, 1.0f);
     check("attn_flash_combine");
 }
@@ -5616,9 +5768,17 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
     n_split = std::max(1, std::min<int>(n_split, (int) (scratch_floats / per_split)));
     float* o_part = scratch;
     float2* ml_part = (float2*) (scratch + (size_t) n_split * Tq * H * kFaD);
+    if (!tensor_cores_available()) {
+        attn_flash_pascal_kernel<<<dim3((Tq+3)/4,H,n_split),128,0,s>>>(q16,q_ld,kc,vc,kv_cap,H,KV,Tq,qpos0,
+            qk_scale,bias,extent,window,n_split,o_part,ml_part,page_table);
+        check("attn_flash_pascal_fp8");
+        attn_flash_combine_kernel<double><<<dim3(Tq,H),kFaD,0,s>>>(o_part,ml_part,n_split,Tq,H,sink,out,o_ld,v_inv_scale);
+        check("attn_flash_pascal_combine");
+        return;
+    }
     attn_flash_launch<kFaNW, false, uint8_t>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent, window,
                                              n_split, o_part, ml_part, s, page_table);
-    attn_flash_combine_kernel<<<dim3((unsigned) Tq, (unsigned) H), kFaD, 0, s>>>(o_part, ml_part, n_split, Tq, H, sink,
+    attn_flash_combine_kernel<float><<<dim3((unsigned) Tq, (unsigned) H), kFaD, 0, s>>>(o_part, ml_part, n_split, Tq, H, sink,
                                                                                  out, o_ld, v_inv_scale);
     check("attn_flash_combine");
 }
@@ -5958,7 +6118,7 @@ void expert_limb_mv(bool gate, const uint8_t* const* blob, size_t offset, int C,
     check("nv_expert_limb");
 }
 bool experts_mma_fits(int ty_gate, int ty_up, int ty_down, int C, int F) {
-    return ty_gate == kNVFP4 && ty_up == kNVFP4 && ty_down == kNVFP4 && C % 64 == 0 && F % 64 == 0;
+    return tensor_cores_available() && ty_gate == kNVFP4 && ty_up == kNVFP4 && ty_down == kNVFP4 && C % 64 == 0 && F % 64 == 0;
 }
 static int experts_mma_split(bool gate) {
     static const int wg = getenv("IK2_EXPERT_MMA_SPLIT") ? atoi(getenv("IK2_EXPERT_MMA_SPLIT")) : 8;
@@ -6023,7 +6183,7 @@ void enable_grouped_tensor_products(bool enabled) { grouped_tensor_products = en
 void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
-    static const bool use_group_mma = getenv("IK2_GROUP_MMA") && (atoi(getenv("IK2_GROUP_MMA")) & 2);
+    static const bool use_group_mma = tensor_cores_available() && getenv("IK2_GROUP_MMA") && (atoi(getenv("IK2_GROUP_MMA")) & 2);
     if (grouped_tensor_products && use_group_mma && ty_down == kNVFP4 && C % 16 == 0 && F % 64 == 0) {
         grouped_expert_mma<false, 4><<<dim3(C / 16, G), 128, 0, s>>>(blob, nullptr, off_down, C, F, h, nullptr, y,
                                                                      nullptr, nullptr, 0, 0, n, row);
@@ -6077,7 +6237,7 @@ void experts_gate_up_swiglu_g(const uint8_t* const* blob, const int* n, const in
                               const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s,
                               const uint16_t* input16) {
     if (G <= 0) return;
-    static const bool use_group_mma = getenv("IK2_GROUP_MMA") && (atoi(getenv("IK2_GROUP_MMA")) & 1);
+    static const bool use_group_mma = tensor_cores_available() && getenv("IK2_GROUP_MMA") && (atoi(getenv("IK2_GROUP_MMA")) & 1);
     if (grouped_tensor_products && use_group_mma && input16 && ty_gate == kNVFP4 && ty_up == kNVFP4 && F % 8 == 0 && C % 64 == 0) {
         grouped_expert_mma<true, 4><<<dim3(F / 8, G), 128, 0, s>>>(blob, tok, eb0, C, F, nullptr, h, nullptr, sg, su,
                                                                    gcap, ucap, n, row, input16);
@@ -6229,8 +6389,23 @@ void attn_decode_fp8(const float* q, const float* r, const float* sink, const ui
                      window, scratch, out, s, page_table);
 }
 
+__global__ void q8_simt_rows(const int8_t* q, const uint16_t* scales, int N, int K,
+                                      const uint16_t* x, float* y, int ldy) {
+    const int lane=threadIdx.x&31, row=blockIdx.x*8+threadIdx.x/32, t=blockIdx.y;
+    if(row>=N) return;
+    float sum=0;
+    for(int k=lane;k<K;k+=32)
+        sum += h2f(f2h((float)q[(size_t)row*K+k] * h2f(scales[(size_t)row*(K/32)+k/32]))) * h2f(x[(size_t)t*K+k]);
+    for(int d=16;d;d>>=1) sum += __shfl_down_sync(0xffffffff,sum,d);
+    if(!lane) y[(size_t)t*ldy+row]=sum;
+}
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s) {
+    if (!tensor_cores_available()) {
+        q8_simt_rows<<<dim3((N+7)/8,T),256,0,s>>>(q,d,N,K,x,y,ldy);
+        check("q8_simt_rows");
+        return;
+    }
     q8_mma_tile<4><<<dim3((N + 15) / 16, (T + 7) / 8), 128, 0, s>>>(q, d, N, K, x, T, y, ldy);
     check("q8_mma_tile");
 }
@@ -6339,7 +6514,45 @@ void attn_decode_fp8_at(const float* q, const float* r, const float* sink, const
     check("attn_decode_fp8_at (combine)");
 }
 
+
+// Pascal verification windows reuse the existing independently checked SIMT
+// attention. Positions stay on-device, so CUDA graph replay remains valid.
+__global__ void pascal_unpack_qr(const uint16_t* q, const float* r, int r_ld, int H, int R, int T,
+                                float* qf, float* rf) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<T*H*128) qf[i]=h2f(q[i]);
+    if(i<T*H*R) rf[i]=r[(size_t)(i/(H*R))*r_ld+i%(H*R)];
+}
+__global__ void pascal_attn_finish(const float* x, int H, int T, const float* gate, int gate_ld,
+                                 float* out, uint16_t* out16) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=T*H*128) return;
+    float v=x[i];
+    if(gate) v *= 1.0f/(1.0f+expf(-gate[(size_t)(i/(H*128))*gate_ld+i%(H*128)]));
+    if(out) out[i]=v;
+    if(out16) out16[i]=f2h(v);
+}
+template<class KV>
+void pascal_attn(const uint16_t* q, const float* r, int r_ld, const float* sink,
+                 const KV* kc, const KV* vc, int cap, int H, int Hkv, const int* pos, int qpos,
+                 int T, int splits, float scale, float v_inv, const float* proj, int R, int extent,
+                 int window, float* scratch, float* out, const float* gate, int gate_ld,
+                 uint16_t* out16, cudaStream_t stream, const int* pages) {
+    const int P=std::min(128,std::max(1,splits*kWaNW-2));
+    float* qf=scratch+(size_t)P*T*H*130;
+    float* rf=qf+(size_t)T*H*128;
+    pascal_unpack_qr<<<(T*H*128+255)/256,256,0,stream>>>(q,r,r_ld,H,R,T,qf,rf);
+    const int k0=window<(1<<30)?std::max(0,qpos-window+1):0;
+    attn_split_kernel<KV><<<dim3(H,P,T),128,0,stream>>>(qf,rf,kc,vc,cap,H,Hkv,k0,qpos+T-k0,qpos,
+                                                     scale,proj,R,extent,window,scratch,pos,pages);
+    // qf is no longer read after the split pass; reuse it for the result.
+    attn_combine_kernel<<<dim3(H,T),128,0,stream>>>(sink,scratch,H,P,v_inv,qf);
+    pascal_attn_finish<<<(T*H*128+255)/256,256,0,stream>>>(qf,H,T,gate,gate_ld,out,out16);
+    check("pascal_attn");
+}
+
 int attn_decode_mma_blocks(int Hkv) {
+    if (!tensor_cores_available()) return 16;
     int dev = 0, n_sm = 0, occ16 = 0, occ8 = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, dev);
@@ -6354,6 +6567,11 @@ void attn_decode_mma_impl(const uint16_t* q16, const float* r, const float* sink
                           int H, int Hkv, const int* pos, int qpos, int n_split, float qk_scale, float v_inv,
                           const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
                           const float* gate, uint16_t* out16, cudaStream_t s, const int* page_table = nullptr) {
+    if (!tensor_cores_available()) {
+        pascal_attn(q16,r,H*d_rel,sink,kc,vc,kv_cap,H,Hkv,pos,qpos,1,n_split,qk_scale,v_inv,
+                    proj,d_rel,extent,window,scratch,out,gate,H*128,out16,s,page_table);
+        return;
+    }
     if (H % Hkv || H / Hkv > 8 || n_split < 1 || (kv_cap > 0 && kv_cap < 16)) {
         std::fprintf(stderr, "ik2::k::attn_decode_mma: %d heads on %d, %d splits, a cache of %d\n", H, Hkv, n_split,
                      kv_cap);
@@ -6468,6 +6686,11 @@ static void attn_block_impl(const uint16_t* q16, const float* r, int r_ld, const
                             float qk_scale, float v_inv, const float* proj, int d_rel, int extent, int window,
                             float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
                             cudaStream_t s, const int* page_table = nullptr) {
+    if (!tensor_cores_available()) {
+        pascal_attn(q16,r,r_ld,sink,kc,vc,kv_cap,H,Hkv,pos,0,T,n_split,qk_scale,v_inv,
+                    proj,d_rel,extent,window,scratch,out,gate,gate_ld,out16,s,page_table);
+        return;
+    }
     const int R = H / Hkv, NC = T * R;
     if (H % Hkv || T < 1 || NC > 24 || n_split < 1 || (kv_cap > 0 && kv_cap < 16 + T)) {
         std::fprintf(stderr, "ik2::k::attn_block: %d heads on %d, %d tokens, %d splits, a cache of %d\n", H, Hkv, T,

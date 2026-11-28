@@ -14,6 +14,10 @@
 
 namespace ik2::k {
 
+// The Inkling CUDA tensor-core kernels require Ampere; Pascal uses GPU SIMT.
+bool tensor_cores_available();
+void gemm_bf16_simt(const uint16_t* w, const uint16_t* x, int N, int K, int T, float* y, int ldy, cudaStream_t s);
+
 /// Paged global KV pool constants: 256 positions per page.
 constexpr int kKvPageShift = 8;
 constexpr int kKvPageSize = 1 << kKvPageShift;
