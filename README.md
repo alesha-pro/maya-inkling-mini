@@ -1,5 +1,7 @@
 <h1 align="center">Inkling 2 Mini on ONE RTX 3090: 128 tok/s plain, up to 212 with DSpark</h1>
 
+> **Experimental Tesla P40 / Pascal support:** this branch adds GPU SIMT paths for the Inkling Mini backend. See the [P40 build guide and validation limits](docs/PASCAL-P40.md). The RTX 3090 speeds below are upstream measurements, not P40 results.
+
 <p align="center"><b>Thinking Machines' 26B looped MoE, all of it in 24 GB of VRAM. 126 to 128 tok/s plain decode, 182 to 207 tok/s through the HTTP server on new code and up to 212 tok/s on edits with the official DSpark drafter, 2,742 tok/s prefill, up to 344K context, images and tools. llama.cpp gets 57 tok/s on the same card. Also runs on 8 GB GPUs at ~41 tok/s, Linux and Windows, NVIDIA CUDA and AMD HIP, with continuous batching (<code>--parallel</code>) and host-RAM conversation caching (<code>IK2_SLOT_KEEP</code>).</b></p>
 
 <p align="center">

@@ -4,6 +4,8 @@
 
 ## Quick start
 
+For the experimental Tesla P40 (`sm_61`, CUDA 12.x) path, use the separate [Pascal/P40 guide](PASCAL-P40.md). Its build flags, supported execution paths and performance differ from the RTX 3090 instructions below.
+
 You need Linux or Windows (MSVC), an NVIDIA GPU (`sm_80` or newer; 24 GB for all experts in VRAM, or 8 GB+ with `ik2-mini-8gb.json`) with CUDA 12.8+ / 13.x and `nvcc` on the `PATH`, or an AMD GPU with ROCm/HIP, CMake 3.21 or newer, Ninja, and Python 3.10 or newer. The model takes 17.6 GB on disk and 23.6 GiB of VRAM at the full 344K context.
 
 ### 1. Build the engine
