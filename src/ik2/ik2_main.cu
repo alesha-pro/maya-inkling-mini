@@ -2877,7 +2877,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot = 
             k::experts_block_gu(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.eb[0], C, c.F, limbs, g_blk.sg,
                                 g_blk.su, c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_block_down(g_blk.blob, g_blk.n, g_blk.row, S, Ly.eb[0] + Ly.eb[1], C, c.F, W.h16, W.y32, g_s);
-        } else if (Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 && Ly.ty[2] == k::kQ8_0 && C % 32 == 0 && c.F % 32 == 0) {
+        } else if (k::tensor_cores_available() && Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 && Ly.ty[2] == k::kQ8_0 && C % 32 == 0 && c.F % 32 == 0) {
             uint16_t* limbs = (uint16_t*) W.gu32;
             k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
             k::experts_block_gu_q8(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.eb[0], C, c.F, limbs, g_blk.sg,
@@ -4072,7 +4072,7 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     const Config& c = M.c;
     // the attention's scratch for 256 queries against the whole context: few, large GEMMs (the default ~400 MB left
     // room for only ~20 queries a step at 100k tokens) - also lent for a short prompt at the end of a long context
-    const size_t lg_want = (g_flash && !g_kv_fp8 && c.D == 128) ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
+    const size_t lg_want = (g_flash && c.D == 128 && (!g_kv_fp8 || !k::tensor_cores_available())) ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
     const bool long_ctx = lg_want > W.lg_cap;
     if (n <= W.T_sup && !long_ctx) return W.T_sup;
     int p = -1;
@@ -4724,6 +4724,14 @@ int main(int argc, char** argv) {
     g_graph = !(getenv("IK2_GRAPH") && !std::atoi(getenv("IK2_GRAPH")));
     g_block = !(getenv("IK2_BLOCK") && !std::atoi(getenv("IK2_BLOCK")));
     g_attn_mma = c.D == 128 && c.H / c.KV <= 8 ? (getenv("IK2_ATTN_MMA") ? std::atoi(getenv("IK2_ATTN_MMA")) : 1) : 0;
+    if (!k::tensor_cores_available()) {
+        // FP8 E4M3 storage uses the validated SIMT attention path on Pascal.
+        // Prefill flash dispatch now has a tiled SIMT implementation for Pascal.
+        g_attn_mma = 0;
+        g_group_attn = false;
+        if (g_parallel != 1) die("Pascal currently requires --parallel 1");
+        std::fprintf(stderr, "Pascal: GPU SIMT attention/experts and FP32 BF16 drafter products; tensor cores disabled; tiled flash prefill=%d\n", g_flash ? 1 : 0);
+    }
     g_mma_split = k::attn_decode_mma_blocks(c.KV);
     if (g_parallel > 1 && n_gpu > 1) die("--parallel > 1 requires --gpus 1");
     if (n_gpu == 1 && getenv("IK2_KV_MANAGED") && atoi(getenv("IK2_KV_MANAGED"))) {
@@ -4793,6 +4801,8 @@ int main(int argc, char** argv) {
                     exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0,
                     draft_path.empty() ? "" : (", the drafter " + fmt_gib(draft_b + (size_t) ctx * draft_tok)).c_str(),
                     fr0 / 1073741824.0, fits ? "every expert stays in VRAM" : "the experts in host memory, a cache of them in VRAM");
+        if (!fits && getenv("IK2_REQUIRE_RESIDENT") && atoi(getenv("IK2_REQUIRE_RESIDENT")))
+            die("All-GPU residency is required: free VRAM or reduce context before loading Maya");
         if (!fits && exp_b <= (size_t) (cache_gb * 1073741824.0) && !(getenv("IK2_FAST") && !std::atoi(getenv("IK2_FAST")))) {
             // the largest context (a multiple of 4096) that would keep every expert in VRAM, if any
             // (half a GiB more than the estimate: what the dense weights, the work buffers and the drafter take in the

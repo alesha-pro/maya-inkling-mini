@@ -27,6 +27,7 @@ namespace k = ik2::k;
 namespace {
 
 int g_fail = 0;
+bool g_pascal_profile = false;
 std::mt19937 rng(20261116);
 
 #define CU(x)                                                                                  \
@@ -688,6 +689,7 @@ void test_experts_mv() {
                           {k::kIQ3_XXS, k::kIQ3_XXS, k::kNVFP4, "IQ3_XXS / NVFP4"},
                           {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K, "IQ4_XS / Q6_K"}};
     for (const Case& cs : cases) {
+        if (g_pascal_profile && cs.tg == k::kIQ4_XS) { std::printf("SKIP IQ4_XS experts: outside the installed NVFP4/Q8 Pascal profile\n"); continue; }
         const int E = 3;
         auto g = rand_blocks(cs.tg, (size_t) E * F * C), u = rand_blocks(cs.tu, (size_t) E * F * C),
              d = rand_blocks(cs.td, (size_t) E * C * F);
@@ -1549,6 +1551,82 @@ void test_attn_flash() {
         for (uint16_t* p : {dq, dk, dv}) cudaFree(p);
         for (float* p : {db, ds, dout, dscr}) cudaFree(p);
     }
+}
+
+// Independent double reference for the Pascal tiled prefill implementation.
+void test_pascal_flash(bool long_only = false) {
+    const auto saved_rng = rng;
+    rng.seed(20261127);
+    constexpr int H=6, KV=2, D=128, qld=H*D+3, old=H*D+5;
+    struct Case { int T, pos, window, cap, splits; bool paged, bias, limited; };
+    const Case cases[] = {
+        {1,0,1<<30,0,1,false,true,false}, {3,0,1<<30,0,16,false,true,false},
+        {5,300,1<<30,0,3,false,true,false}, {33,1500,1<<30,0,7,false,true,false},
+        {70,2000,256,400,7,false,true,false}, {9,600,1<<30,0,7,true,true,false},
+        {5,510,1<<30,0,16,true,false,false}, {3,16384,1<<30,0,128,false,true,false},
+        {9,300,1<<30,0,7,false,true,true}, {5,600,1,32,3,false,false,false},
+        {3,102400,1<<30,0,128,true,true,false}, {5,131072,1024,2048,3,false,true,false}
+    };
+    for (int fp8=0; fp8<2; ++fp8) for (const auto& c:cases) {
+        if ((c.pos >= 100000) != long_only) continue;
+        const int n=c.pos+c.T, extent=67, pages=(n+255)/256;
+        const int rows=c.cap?c.cap:c.paged?pages*256:n;
+        const float ki=fp8?1.f/16:1, vi=fp8?1.f/32:1, scale=1.f/std::sqrt(128.f);
+        std::vector<int> pt(pages);
+        for(int i=0;i<pages;++i) pt[i]=pages-1-i;
+        auto row = [&](int pos) { return c.paged?(pt[pos/256]*256+pos%256):c.cap?pos%c.cap:pos; };
+        std::vector<uint16_t> k16((size_t)rows*KV*D,0x7e00),v16(k16.size(),0x7e00);
+        std::vector<uint8_t> k8(k16.size(),0x7f),v8(k16.size(),0x7f);
+        std::vector<double> kr(k16.size()),vr(k16.size());
+        for(int pos=0;pos<n;++pos) for(int x=0;x<KV*D;++x) {
+            const size_t i=(size_t)row(pos)*KV*D+x;
+            if(fp8) {
+                uint8_t a=rng()&255,b=rng()&255;
+                if((a&127)>0x68) a=(a&128)|0x60;
+                if((b&127)>0x68) b=(b&128)|0x60;
+                k8[i]=a;v8[i]=b;kr[i]=e4m3fn_to_f32_host(a)*ki;vr[i]=e4m3fn_to_f32_host(b)*vi;
+            } else {
+                k16[i]=f2h_host(frand());v16[i]=f2h_host(frand());
+                kr[i]=h2f_host(k16[i]);vr[i]=h2f_host(v16[i]);
+            }
+        }
+        std::vector<uint16_t> q((size_t)c.T*qld);
+        for(auto& x:q) x=f2h_host(frand(2));
+        auto bias=fvec((size_t)c.T*H*extent,2),sink=fvec((size_t)c.T*H,3);
+        const size_t used=(size_t)(c.limited?2:c.splits)*c.T*H*(D+2);
+        std::vector<float> scratch(used+64,-777),output((size_t)c.T*old,-777);
+        auto *dq=dev(q);auto *dk16=dev(k16),*dv16=dev(v16);auto *dk8=dev(k8),*dv8=dev(v8);
+        auto *dp=dev(pt);auto *db=dev(bias),*ds=dev(sink),*dout=dev(output),*dscr=dev(scratch);
+        if(fp8) k::attn_flash_fp8(dq,qld,dk8,dv8,c.cap,H,KV,D,c.T,c.pos,scale*ki,vi,
+            c.bias?db:nullptr,extent,c.window,ds,dout,old,dscr,used,c.splits,0,c.paged?dp:nullptr);
+        else k::attn_flash_f16(dq,qld,dk16,dv16,c.cap,H,KV,D,c.T,c.pos,scale,
+            c.bias?db:nullptr,extent,c.window,ds,dout,old,dscr,used,c.splits,0,c.paged?dp:nullptr);
+        const auto got=host(dout,output.size()), sc=host(dscr,scratch.size());
+        std::vector<float> compact;std::vector<double> want;
+        for(int qi=0;qi<c.T;++qi) for(int h=0;h<H;++h) {
+            const int qp=c.pos+qi,lo=std::max(0,qp-c.window+1),g=h/(H/KV);
+            std::vector<double> scores(qp-lo+1);double m=sink[qi*H+h];
+            for(int kp=lo;kp<=qp;++kp) {
+                double a=0;for(int d=0;d<D;++d) a+=h2f_host(q[(size_t)qi*qld+h*D+d])*kr[((size_t)row(kp)*KV+g)*D+d];
+                a*=scale;if(c.bias&&qp-kp<extent) a+=bias[((size_t)qi*H+h)*extent+qp-kp];
+                scores[kp-lo]=a;m=std::max(m,a);
+            }
+            double den=std::exp(sink[qi*H+h]-m);for(auto& a:scores){a=std::exp(a-m);den+=a;}
+            double out[D]={};for(int kp=lo;kp<=qp;++kp) for(int d=0;d<D;++d)
+                out[d]+=scores[kp-lo]/den*vr[((size_t)row(kp)*KV+g)*D+d];
+            for(int d=0;d<D;++d){want.push_back(out[d]);compact.push_back(got[(size_t)qi*old+h*D+d]);}
+        }
+        char label[180];std::snprintf(label,sizeof label,"Pascal flash %s T=%d pos=%d cap=%d splits=%d page=%d bias=%d limited=%d",
+            fp8?"fp8":"f16",c.T,c.pos,c.cap,c.splits,c.paged,c.bias,c.limited);
+        expect(label,compact,want,1e-3,3e-4);
+        bool guards=true;
+        for(size_t i=used;i<sc.size();++i) guards &= sc[i]==-777;
+        for(int qi=0;qi<c.T;++qi) for(int d=H*D;d<old;++d) guards &= got[(size_t)qi*old+d]==-777;
+        expect_true("Pascal flash scratch/output bounds",guards);
+        cudaFree(dq);cudaFree(dk16);cudaFree(dv16);cudaFree(dk8);cudaFree(dv8);cudaFree(dp);
+        cudaFree(db);cudaFree(ds);cudaFree(dout);cudaFree(dscr);
+    }
+    rng=saved_rng;
 }
 
 void test_round2_fused() {
@@ -2906,12 +2984,116 @@ void test_attn_slots() {
         cudaFree(dsw);
 }
 
-int main() {
+
+void test_pascal_bf16() {
+    const auto saved_rng = rng;
+    const int N=35,K=128,ld=43;
+    std::vector<uint16_t> w(N*K);
+    auto tobf=[](float f) { uint32_t u; std::memcpy(&u,&f,4);return (uint16_t)(u>>16); };
+    auto frombf=[](uint16_t b) { uint32_t u=(uint32_t)b<<16;float f;std::memcpy(&f,&u,4);return f; };
+    for(auto& v:w) v=tobf(frand());
+    auto* dw=dev(w);
+    for(int T:{1,3,8}) {
+        std::vector<uint16_t> x(T*K);for(auto& v:x)v=tobf(frand());
+        auto* dx=dev(x);auto* dy=dev_n<float>(T*ld);
+        k::gemm_bf16_simt(dw,dx,N,K,T,dy,ld,0);
+        std::vector<double> want(T*ld);
+        for(int t=0;t<T;t++) for(int n=0;n<N;n++) for(int k0=0;k0<K;k0++)
+            want[t*ld+n]+=(double)frombf(w[n*K+k0])*frombf(x[t*K+k0]);
+        expect("BF16 GPU SIMT matrix product",host(dy,T*ld),want,1e-5,1e-5);
+        cudaFree(dx);cudaFree(dy);
+    }
+    cudaFree(dw);
+    rng = saved_rng;
+}
+void test_pascal_block_attention() {
+    const auto saved_rng = rng;
+    constexpr int H=6,KV=2,D=128,R=16,T=3,NK=64,qpos=32,extent=64,rld=H*R+7,gld=H*D+11;
+    const int split=8;
+    auto q=fvec(T*H*D,.5f),r=fvec(T*H*R,.2f),proj=fvec(extent*R,.2f),sink=fvec(T*H),gate=fvec(T*gld);
+    std::vector<uint16_t> q16(q.size()),kc(NK*KV*D),vc(kc.size());
+    for(size_t i=0;i<q.size();i++) q16[i]=f2h_host(q[i]),q[i]=h2f_host(q16[i]);
+    for(auto& v:kc)v=f2h_host(frand());for(auto& v:vc)v=f2h_host(frand());
+    std::vector<float> padded(T*rld);
+    for(int t=0;t<T;t++)std::copy(r.begin()+t*H*R,r.begin()+(t+1)*H*R,padded.begin()+t*rld);
+    auto *dq=dev(q),*dr=dev(r),*dpadded=dev(padded),*dp=dev(proj),*dsink=dev(sink),*dg=dev(gate);
+    auto *dq16=dev(q16),*dk=dev(kc),*dv=dev(vc);
+    int* pos=dev(std::vector<int>{qpos,qpos+1,qpos+2});
+    const size_t count=T*k::attn_decode_mma_scratch(H,split);
+    auto* scratch=dev_n<float>(count+64);auto* ref=dev_n<float>(T*H*D);auto* out=dev_n<float>(T*H*D);
+    auto* out16=dev_n<uint16_t>(T*H*D);
+    k::attn_multi_f16(dq,dr,dsink,dk,dv,0,T,H,KV,0,qpos+T,qpos,1.0f/std::sqrt((float)D),dp,R,extent,1<<30,scratch,ref,0);
+    auto want=host(ref,T*H*D);std::vector<double> expected(want.size());
+    for(size_t i=0;i<want.size();i++) expected[i]=want[i]/(1.0+std::exp(-(double)gate[(i/(H*D))*gld+i%(H*D)]));
+    k::attn_block_f16(dq16,dpadded,rld,dsink,dk,dv,0,H,KV,pos,T,split,1.0f/std::sqrt((float)D),dp,R,extent,1<<30,scratch,out,dg,gld,out16,0);
+    expect("Pascal window attention / stride / gate",host(out,want.size()),expected,2e-5,2e-5);
+    auto hh=host(out16,want.size());std::vector<float> rounded(hh.size());
+    for(size_t i=0;i<hh.size();i++)rounded[i]=h2f_host(hh[i]);
+    expect("Pascal window FP16 output",rounded,expected,1e-3,1e-3);
+    const auto guard=host(scratch+count,64);expect("Pascal window scratch bounds",guard,std::vector<double>(64),0,0);
+    cudaFree(dq);cudaFree(dr);cudaFree(dpadded);cudaFree(dp);cudaFree(dsink);cudaFree(dg);cudaFree(dq16);cudaFree(dk);cudaFree(dv);cudaFree(pos);cudaFree(scratch);cudaFree(ref);cudaFree(out);cudaFree(out16);
+    rng = saved_rng;
+}
+
+
+void test_pascal_fp8_block_attention() {
+    const auto saved_rng = rng; // New coverage must not change the existing deterministic fixtures.
+    constexpr int H=6,KV=2,D=128,R=16,NK=64,qpos=32,extent=64,rld=H*R+7,gld=H*D+11;
+    for(int T : {1,3,8}) {
+        const int split=8;
+        const float k_inv=1.0f/16, v_inv=1.0f/32;
+        auto q=fvec(T*H*D,.5f),r=fvec(T*H*R,.2f),proj=fvec(extent*R,.2f),sink=fvec(T*H),gate=fvec(T*gld);
+        std::vector<uint16_t> q16(q.size());
+        std::vector<uint8_t> kc(NK*KV*D),vc(kc.size());
+        for(size_t i=0;i<q.size();i++) q16[i]=f2h_host(q[i]),q[i]=h2f_host(q16[i]);
+        for(auto& v:kc)v=(uint8_t)(rng()%0x60u); for(auto& v:vc)v=(uint8_t)(rng()%0x60u);
+        std::vector<float> padded(T*rld);
+        for(int t=0;t<T;t++)std::copy(r.begin()+t*H*R,r.begin()+(t+1)*H*R,padded.begin()+t*rld);
+        auto *dq=dev(q),*dr=dev(r),*dpadded=dev(padded),*dp=dev(proj),*dsink=dev(sink),*dg=dev(gate);
+        auto *dq16=dev(q16);auto *dk=dev(kc),*dv=dev(vc);
+        std::vector<int> positions(T);for(int t=0;t<T;t++)positions[t]=qpos+t;
+        int* pos=dev(positions);
+        const size_t count=T*k::attn_decode_mma_scratch(H,split);
+        auto* scratch=dev_n<float>(count+64);auto* ref=dev_n<float>(T*H*D);auto* out=dev_n<float>(T*H*D);
+        auto* out16=dev_n<uint16_t>(T*H*D);
+        k::attn_multi_fp8(dq,dr,dsink,dk,dv,0,T,H,KV,0,qpos+T,qpos,k_inv/std::sqrt((float)D),v_inv,dp,R,extent,1<<30,scratch,ref,0);
+        auto want=host(ref,T*H*D);std::vector<double> expected(want.size());
+        for(size_t i=0;i<want.size();i++) expected[i]=want[i]/(1.0+std::exp(-(double)gate[(i/(H*D))*gld+i%(H*D)]));
+        k::attn_block_fp8(dq16,dpadded,rld,dsink,dk,dv,0,H,KV,pos,T,split,k_inv/std::sqrt((float)D),v_inv,dp,R,extent,1<<30,scratch,out,dg,gld,out16,0);
+        expect("Pascal FP8 window / stride / gate",host(out,want.size()),expected,2e-5,2e-5);
+        auto hh=host(out16,want.size());std::vector<float> rounded(hh.size());
+        for(size_t i=0;i<hh.size();i++)rounded[i]=h2f_host(hh[i]);
+        expect("Pascal FP8 window FP16 output",rounded,expected,1e-3,1e-3);
+        expect("Pascal FP8 window scratch bounds",host(scratch+count,64),std::vector<double>(64),0,0);
+        cudaFree(dq);cudaFree(dr);cudaFree(dpadded);cudaFree(dp);cudaFree(dsink);cudaFree(dg);cudaFree(dq16);cudaFree(dk);cudaFree(dv);cudaFree(pos);cudaFree(scratch);cudaFree(ref);cudaFree(out);cudaFree(out16);
+    }
+    rng = saved_rng;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--fp8-only") == 0) {
+        test_fp8_kv();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--long-flash-only") == 0) {
+        test_pascal_flash(true);
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--flash-only") == 0) {
+        test_attn_flash(); test_pascal_flash();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    g_pascal_profile = argc == 2 && std::strcmp(argv[1], "--pascal-profile") == 0;
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
     cudaDeviceProp p{};
     CU(cudaGetDeviceProperties(&p, 0));
     std::printf("ik2_kernels_test on %s (sm_%d%d)\n", p.name, p.major, p.minor);
+    test_pascal_bf16();
+    if (p.major < 8) { test_pascal_block_attention(); test_pascal_fp8_block_attention(); }
     test_rms();
     test_l2clip();
     test_conv();
@@ -2931,15 +3113,16 @@ int main() {
     test_round2_fused();
     test_fp8_kv();
     test_round6();
-    test_attn_flash();   // (last: its random data leaves the others' as they were)
+    if (p.major >= 8) test_attn_flash();   // (last: its random data leaves the others' as they were)
     test_attn_decode_mma();
     test_cand_topk();
     test_token_path();
     test_expert_limbs();
-    test_experts_mma();
+    if (p.major >= 8) test_experts_mma();
     test_q8_verify_tile();
     test_conv_slots();
-    test_attn_slots();
+    if (p.major >= 8) test_attn_slots();
+    else { test_attn_flash(); test_pascal_flash(); std::printf("SKIP Ampere-only expert-MMA/multi-slot kernels; Pascal uses SIMT paths\n"); }
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
