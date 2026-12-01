@@ -574,7 +574,8 @@ shows which way a pair of cards' peer copies behave; `tests/ik2_kernels_test.cu`
 written for `mma.sync` / `ldmatrix` / `cp.async` run through AMD versions that keep their fragment layouts; the prompt's
 hot paths have kernels of their own on RDNA 3 / 3.5 / 4's matrix cores (`src/ik2/ik2_rdna.inc`): a layer's routed
 experts in three launches straight from their blocks (`IK2_RDNA_MOE=0`: off) and the fused attention in 24 KB of shared
-memory (`IK2_RDNA_FLASH=0`: off); the other FP16 GEMMs take hipBLASLt's kernel measured once per shape, kept in
+memory (`IK2_RDNA_FLASH=0`: off) - on RDNA 4 (gfx12) a chunk's attention is instead one launch on the WMMA with
+the relative bias computed in the kernel (`IK2_FA_PREFILL=0`: off); the other FP16 GEMMs take hipBLASLt's kernel measured once per shape, kept in
 `lt-picks.txt` beside the GGUF (`IK2_LT_STORE` names another file). Tokens take the scalar expert kernels
 (`IK2_EXPERT_MMA=1`: the mma layout). Answers repeat on a GPU (every sum in a fixed order) but are not CUDA's bits.
 The engine refuses an AMD GPU older than RDNA 3 at its start; on an APU (Strix / Gorgon Halo) it counts the RAM the
