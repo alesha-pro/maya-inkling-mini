@@ -6,8 +6,8 @@
 //
 // The prompt's routed experts: a layer's experts over a chunk in three launches, straight from their blocks (NVFP4 or
 // Q8_0, made FP16 in shared memory - exact: a code times its scale is an FP16; or IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M,
-// made the FP16 values decode_f16 gives), instead of a decode to FP16 and two BLAS products an expert.  The rows (a token's pick each) lie grouped by expert, in expert order; a tile is up to 32
-// rows of one expert.  gate / up: a block 64 rows of gate and the same 64 of up against a tile's rows, SwiGLU in the
+// made the FP16 values decode_f16 gives), instead of a decode to FP16 and two BLAS products an expert.  The rows (a token's pick each) lie grouped by expert, in expert order; a tile is up to 256
+// rows of one expert (experts_rdna_big_kernel; IK2_RDNA_BIG=0: up to 32, experts_rdna_kernel - the same bits).  gate / up: a block 64 rows of gate and the same 64 of up against a tile's rows, SwiGLU in the
 // registers (a lane holds a row's gate and up); down: 128 rows of down.  Then each token's picks summed in expert
 // order (the order the CUDA path adds them in).
 // (AMD builds only: ik2_kernels.cu includes it under MAYA_USE_HIP, after rdna_wmma.hpp)
@@ -86,8 +86,7 @@ __device__ __forceinline__ void rm_load_w(const uint8_t* row, int ks, uint32_t (
     }
 }
 template <int TY, int N>
-__device__ __forceinline__ void rm_store_w(const uint32_t (&w)[N], int ks, uint16_t* dst) {
-    uint32_t h[32];
+__device__ __forceinline__ void rm_decode_w(const uint32_t (&w)[N], int ks, uint32_t (&h)[32]) {
     if constexpr (TY == kNVFP4) {
 #pragma unroll
         for (int sb = 0; sb < 4; ++sb) {   // sub-block sb: values 0..7 the low nibbles of its 8 bytes, 8..15 the high
@@ -175,11 +174,31 @@ __device__ __forceinline__ void rm_store_w(const uint32_t (&w)[N], int ks, uint1
             }
         }
     }
+}
+template <int TY, int N>
+__device__ __forceinline__ void rm_store_w(const uint32_t (&w)[N], int ks, uint16_t* dst) {
+    uint32_t h[32];
+    rm_decode_w<TY>(w, ks, h);
     uint4* d4 = (uint4*) dst;
 #pragma unroll
     for (int i = 0; i < 8; ++i) d4[i] = make_uint4(h[4 * i], h[4 * i + 1], h[4 * i + 2], h[4 * i + 3]);
 }
-
+// ... part P of NP of them (values 64 / NP P .. on) to dst + 64 / NP P: the other parts' arithmetic and loads fall away
+template <int TY, int NP, int P, int N>
+__device__ __forceinline__ void rm_store_w_part(const uint32_t (&w)[N], int ks, uint16_t* dst) {
+    constexpr int NW = 32 / NP;   // (words a part)
+    uint32_t h[32];
+    rm_decode_w<TY>(w, ks, h);
+    uint4* d4 = (uint4*) (dst + 2 * NW * P);
+#pragma unroll
+    for (int i = 0; i < NW / 4; ++i)
+        d4[i] = make_uint4(h[NW * P + 4 * i], h[NW * P + 4 * i + 1], h[NW * P + 4 * i + 2], h[NW * P + 4 * i + 3]);
+}
+// a hidden value: SwiGLU of the scaled gate / up sums with their softcaps, as FP16 (one function: the tiles' kernels
+// round it alike)
+__device__ __forceinline__ uint16_t rm_swiglu(float g, float u, float gcap, float ucap) {
+    return f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+}
 #if defined(MAYA_RDNA_WMMA)
 __device__ __forceinline__ maya::kernels::wmma_h16 rm_frag(const uint16_t* p) {
     union {
@@ -260,9 +279,7 @@ __global__ void __launch_bounds__(128) experts_rdna_kernel(const uint8_t* const*
                 const int m = 16 * mh + wmma_row(i, hi);
                 if (m >= nrows) continue;
                 const int r = row0 + m;
-                const float g = acc[j][i] * sg[r], u = acc[j + 2][i] * su[r];
-                h16[(size_t) r * F + col] =
-                    f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+                h16[(size_t) r * F + col] = rm_swiglu(acc[j][i] * sg[r], acc[j + 2][i] * su[r], gcap, ucap);
             }
         }
     } else {
@@ -273,6 +290,142 @@ __global__ void __launch_bounds__(128) experts_rdna_kernel(const uint8_t* const*
             for (int i = 0; i < 8; ++i) {
                 const int m = 16 * mh + wmma_row(i, hi);
                 if (m < nrows) y32[(size_t) (row0 + m) * C + col] = acc[j][i];
+            }
+        }
+    }
+#else
+    __trap();   // (never launched: experts_rdna_available() is false without the matrix cores)
+#endif
+}
+
+// The tiles of up to BM = 256 rows (experts_rdna_tiles' default): the same products - each value of h or y the same
+// 16-value steps in the same order from the same FP16 operands, so the same bits as the 32-row tiles give - with 8x
+// the rows a decoded weight tile serves.  2 BM threads (16 warps): thread t decodes part t / 128 of BM / 64 of W row
+// t % 128 (the other parts' arithmetic falls away); warp w the rows 32 (w % (BM / 32)) .., columns 64 (w / (BM / 32))
+// .. (GU: 32 of gate, the same 32 of up), a warp past the tile's rows idle at the products.  54 KB of shared memory
+// (two blocks a WGP).  gfx12: a lane reads only the 8 values of a row its half of the wave gives the product (half the
+// shared-memory reads of rm_frag).  (BM = 128: 1.05x slower on the R9700, 512-row experts.)
+constexpr int kRbBM = 256;
+#if defined(MAYA_RDNA_WMMA)
+#if defined(__GFX12__)
+using rm_fr = _Float16 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ rm_fr rm_ld(const uint16_t* p, int lane) {   // (p: the row's 16 values of the step)
+    union {
+        uint4 u;
+        rm_fr v;
+    } f;
+    f.u = *(const uint4*) (p + 8 * (lane >> 4));
+    return f.v;
+}
+__device__ __forceinline__ maya::kernels::wmma_f8 rm_mma(rm_fr a, rm_fr b, maya::kernels::wmma_f8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);   // (wmma_f16's product, its operands' halves)
+}
+#else
+using rm_fr = maya::kernels::wmma_h16;
+__device__ __forceinline__ rm_fr rm_ld(const uint16_t* p, int) { return rm_frag(p); }
+__device__ __forceinline__ maya::kernels::wmma_f8 rm_mma(rm_fr a, rm_fr b, maya::kernels::wmma_f8 c) {
+    return maya::kernels::wmma_f16(a, b, c);
+}
+#endif
+#endif
+template <int TY, bool GU, int BM = kRbBM>
+__global__ void __launch_bounds__(2 * BM) experts_rdna_big_kernel(const uint8_t* const* __restrict__ eptr,
+                                                               const int4* __restrict__ tiles, size_t off, size_t rb,
+                                                               const uint16_t* __restrict__ x16, int K, int F, int C,
+                                                               const float* __restrict__ sg,
+                                                               const float* __restrict__ su, float gcap, float ucap,
+                                                               uint16_t* __restrict__ h16, float* __restrict__ y32) {
+#if defined(MAYA_RDNA_WMMA)
+    using namespace maya::kernels;
+    constexpr int MW = BM / 32, NP = BM / 64, XR = BM / 4;   // (warps down the rows; parts of a W row; X rows a pass)
+    __shared__ __align__(16) uint16_t Xs[BM * kRmLd];
+    __shared__ __align__(16) uint16_t Ws[kRmBN * kRmLd];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, mw = warp % MW, nw = warp / MW;
+    const int4 tl = tiles[blockIdx.y];   // (expert, first row, rows <= BM)
+    const int row0 = tl.y, nrows = tl.z;
+    const uint8_t* blob = eptr[tl.x];
+    const int wr = tid & 127, part = tid >> 7;
+    const uint8_t* wrow = GU ? blob + (wr < 64 ? 0 : off) + (size_t) (blockIdx.x * 64 + (wr & 63)) * rb
+                             : blob + off + (size_t) (blockIdx.x * 128 + wr) * rb;
+    // this thread's part of the X tile: rows tid / 8 + BM / 4 i, 8 values from column 8 (tid % 8)
+    const int xr = tid >> 3, xc = (tid & 7) * 8;
+    const uint4* xsrc = (const uint4*) (x16 + (size_t) row0 * K + xc);
+    const int nk = K / kRmBK;
+    const bool act = 32 * mw < nrows;   // (warp-uniform: any of the tile's rows among this warp's 32)
+    uint32_t w[rm_nw<TY>];
+    uint4 xv[4];
+    rm_load_w<TY>(wrow, 0, w);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        xv[i] = xr + XR * i < nrows ? xsrc[(size_t) (xr + XR * i) * (K / 8)] : make_uint4(0u, 0u, 0u, 0u);
+    wmma_f8 acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = wmma_f8{};
+    for (int ks = 0; ks < nk; ++ks) {
+        lds_sync();   // (the previous step's reads of the tiles are done)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) *(uint4*) (Xs + (xr + XR * i) * kRmLd + xc) = xv[i];
+        if constexpr (NP == 2) {
+            if (part) rm_store_w_part<TY, 2, 1>(w, ks, Ws + wr * kRmLd);
+            else rm_store_w_part<TY, 2, 0>(w, ks, Ws + wr * kRmLd);
+        } else {
+            if (part == 0) rm_store_w_part<TY, 4, 0>(w, ks, Ws + wr * kRmLd);
+            else if (part == 1) rm_store_w_part<TY, 4, 1>(w, ks, Ws + wr * kRmLd);
+            else if (part == 2) rm_store_w_part<TY, 4, 2>(w, ks, Ws + wr * kRmLd);
+            else rm_store_w_part<TY, 4, 3>(w, ks, Ws + wr * kRmLd);
+        }
+        lds_sync();
+        if (ks + 1 < nk) {   // (the next step's bytes in flight under this one's products)
+            rm_load_w<TY>(wrow, ks + 1, w);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                xv[i] = xr + XR * i < nrows ? xsrc[(size_t) (xr + XR * i) * (K / 8) + (ks + 1) * (kRmBK / 8)]
+                                            : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (!act) continue;
+#pragma unroll
+        for (int kk = 0; kk < kRmBK / 16; ++kk) {
+            rm_fr a[2], b[4];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) a[i] = rm_ld(Xs + (32 * mw + 16 * i + (lane & 15)) * kRmLd + kk * 16, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int r = GU ? (j < 2 ? 32 * nw + 16 * j : 64 + 32 * nw + 16 * (j - 2)) : 64 * nw + 16 * j;
+                b[j] = rm_ld(Ws + (r + (lane & 15)) * kRmLd + kk * 16, lane);
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = rm_mma(a[i], b[j], acc[i][j]);
+        }
+    }
+    if (!act) return;
+    const int hi = lane >> 4;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        if constexpr (GU) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int col = blockIdx.x * 64 + 32 * nw + 16 * j + (lane & 15);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int m = 32 * mw + 16 * i + wmma_row(e, hi);
+                    if (m >= nrows) continue;
+                    const int r = row0 + m;
+                    h16[(size_t) r * F + col] = rm_swiglu(acc[i][j][e] * sg[r], acc[i][j + 2][e] * su[r], gcap, ucap);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = blockIdx.x * 128 + 64 * nw + 16 * j + (lane & 15);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int m = 32 * mw + 16 * i + wmma_row(e, hi);
+                    if (m < nrows) y32[(size_t) (row0 + m) * C + col] = acc[i][j][e];
+                }
             }
         }
     }
@@ -555,6 +708,19 @@ bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F) {
 namespace {
 size_t rm_row_bytes(int ty, int K) { return ty == kRmF16 ? (size_t) K * 2 : mv_row_bytes(ty, K); }
 template <bool GU, class... A>
+void rm_launch_big(int ty, dim3 g, cudaStream_t s, A... a) {
+    switch (ty) {
+    case kNVFP4: experts_rdna_big_kernel<kNVFP4, GU><<<g, 2 * kRbBM, 0, s>>>(a...); break;
+    case kQ8_0: experts_rdna_big_kernel<kQ8_0, GU><<<g, 2 * kRbBM, 0, s>>>(a...); break;
+    case kIQ2_XXS: experts_rdna_big_kernel<kIQ2_XXS, GU><<<g, 2 * kRbBM, 0, s>>>(a...); break;
+    case kIQ2_XS: experts_rdna_big_kernel<kIQ2_XS, GU><<<g, 2 * kRbBM, 0, s>>>(a...); break;
+    case kIQ1_S: experts_rdna_big_kernel<kIQ1_S, GU><<<g, 2 * kRbBM, 0, s>>>(a...); break;
+    case kIQ1_M: experts_rdna_big_kernel<kIQ1_M, GU><<<g, 2 * kRbBM, 0, s>>>(a...); break;
+    case kRmF16: experts_rdna_big_kernel<kRmF16, GU><<<g, 2 * kRbBM, 0, s>>>(a...); break;
+    default: std::fprintf(stderr, "ik2: experts_rdna: block type %d\n", ty), std::abort();
+    }
+}
+template <bool GU, class... A>
 void rm_launch(int ty, dim3 g, cudaStream_t s, A... a) {
     switch (ty) {
     case kNVFP4: experts_rdna_kernel<kNVFP4, GU><<<g, 128, 0, s>>>(a...); break;
@@ -568,22 +734,41 @@ void rm_launch(int ty, dim3 g, cudaStream_t s, A... a) {
     }
 }
 }  // namespace
-void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
+int experts_rdna_tiles(const int* cnt, const int* start, const int* es, int n_es, int* tiles, int* n_big) {
+    // (IK2_RDNA_BIG=0: every tile 32 rows, as before - the same bits, slower)
+    static const bool big = !(std::getenv("IK2_RDNA_BIG") && !std::atoi(std::getenv("IK2_RDNA_BIG")));
+    const int bm = big ? kRbBM : kRmBM;   // (an expert of a few rows too: 512 threads decode its weights faster)
+    int n = 0;
+    for (int i = 0; i < n_es; ++i)
+        for (int e = es[i], m0 = 0; m0 < cnt[e]; m0 += bm, ++n)
+            tiles[4 * n] = e, tiles[4 * n + 1] = start[e] + m0, tiles[4 * n + 2] = std::min(bm, cnt[e] - m0),
+            tiles[4 * n + 3] = 0;
+    *n_big = big ? n : 0;
+    return n;
+}
+void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int n_big, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
                      uint16_t* h16, cudaStream_t s) {
-    if (n_tiles <= 0) return;
-    const dim3 g((unsigned) (F / 64), (unsigned) n_tiles);
-    rm_launch<true>(ty, g, s, eptr, (const int4*) tiles, off_up, rm_row_bytes(ty, C), x16, C, F, C, sg, su, gcap, ucap,
-                    h16, (float*) nullptr);
-    check("experts_rdna_gu");
+    if (n_big > 0)
+        rm_launch_big<true>(ty, dim3((unsigned) (F / 64), (unsigned) n_big), s, eptr, (const int4*) tiles, off_up,
+                            rm_row_bytes(ty, C), x16, C, F, C, sg, su, gcap, ucap, h16, (float*) nullptr);
+    if (n_tiles > n_big)
+        rm_launch<true>(ty, dim3((unsigned) (F / 64), (unsigned) (n_tiles - n_big)), s, eptr,
+                        (const int4*) tiles + n_big, off_up, rm_row_bytes(ty, C), x16, C, F, C, sg, su, gcap, ucap,
+                        h16, (float*) nullptr);
+    if (n_tiles > 0) check("experts_rdna_gu");
 }
-void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
+void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles, int n_big, int ty, size_t off_down,
                        const uint16_t* h16, int C, int F, float* y32, cudaStream_t s) {
-    if (n_tiles <= 0) return;
-    const dim3 g((unsigned) (C / 128), (unsigned) n_tiles);
-    rm_launch<false>(ty, g, s, eptr, (const int4*) tiles, off_down, rm_row_bytes(ty, F), h16, F, F, C,
-                     (const float*) nullptr, (const float*) nullptr, 0.0f, 0.0f, (uint16_t*) nullptr, y32);
-    check("experts_rdna_down");
+    if (n_big > 0)
+        rm_launch_big<false>(ty, dim3((unsigned) (C / 128), (unsigned) n_big), s, eptr, (const int4*) tiles, off_down,
+                             rm_row_bytes(ty, F), h16, F, F, C, (const float*) nullptr, (const float*) nullptr, 0.0f,
+                             0.0f, (uint16_t*) nullptr, y32);
+    if (n_tiles > n_big)
+        rm_launch<false>(ty, dim3((unsigned) (C / 128), (unsigned) (n_tiles - n_big)), s, eptr,
+                         (const int4*) tiles + n_big, off_down, rm_row_bytes(ty, F), h16, F, F, C,
+                         (const float*) nullptr, (const float*) nullptr, 0.0f, 0.0f, (uint16_t*) nullptr, y32);
+    if (n_tiles > 0) check("experts_rdna_down");
 }
 // ---- One token's attention on RDNA 3 / 3.5 / 4 without the emulated mma16816 (IK2_ATTN_RDNA): attn_decode_mma_kernel's
 // job for an FP8 cache - its grid, its warps' steps of 16 keys and its partials, so attn_decode_mma_combine_kernel

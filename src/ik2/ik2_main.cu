@@ -367,6 +367,10 @@ std::vector<uint8_t> g_ep_own;
 inline int ep_owner(int l, int e) { return g_ep_own[(size_t) l * g_pop_E_ep + e]; }
 bool g_flash_tu = false;   // (the fused prompt attention on Turing: FP16 KV only)
 bool g_flash = true;   // IK2_FLASH=0: the prefill's attention (FP16 KV) through the logits in memory and cuBLAS, not fused
+// IK2_FA_PREFILL (AMD gfx12): the prompt's attention through k::attn_prefill - the WMMA core, the relative bias
+// computed in the kernel, the whole chunk one launch (the default where the device has it); 0: the relative-bias GEMM +
+// attn_flash a 512-row block at a time, as on every other GPU; 2: both on the same inputs, compared (an instrument)
+int g_fa_prefill = 1;
 int g_n_sm = 0;
 bool g_pa70 = false;   // Volta: a prompt chunk's attention on a full layer on mma.m8n8k4 (IK2_PA70=0: cuBLAS)
 // (from this many keys on - a chunk ending there or deeper; below it cuBLAS as before, the answers of v1.1.73;
@@ -2026,9 +2030,24 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int vis, int T, int pos0, 
                 if (!pa70 && ts > 0) die("attn_prompt_v70: refused a chunk after taking the first");
             }
         }
-        if (pa70) {
-        } else
-        if (g_flash && !(g_flash_tu && g_kv_fp8) && c.D == 128 && W.relb && extent <= W.relb_ext) {
+        // gfx12: attn_prefill (IK2_FA_PREFILL; a ring must hold every key of a 128-query block's, as pos % kv_cap is
+        // one subtraction there), else the relative-bias GEMM + attn_flash a 512-row block at a time
+        const bool fa_new = !pa70 && g_fa_prefill && g_flash && c.D == 128 && c.d_rel == 16 && k::attn_prefill_ok() &&
+                            (attn_kv_cap == 0 || attn_kv_cap >= std::min(T, 128) + c.window - 1);
+        const bool fa_old = g_flash && !(g_flash_tu && g_kv_fp8) && c.D == 128 && W.relb && extent <= W.relb_ext;
+        auto run_new = [&] {
+            if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
+            const int k_lo = Ly.sliding ? std::max(0, pos0 + T - 128 - c.window + 1) : 0;   // (the last block's keys)
+            const int ns = k::attn_prefill_splits(T, c.H, pos0 + T - k_lo, g_n_sm);
+            if (g_kv_fp8)
+                k::attn_prefill_fp8(W.x16, HD, Ly.kc8, Ly.vc8, attn_kv_cap, c.H, c.KV, c.D, T, pos0, qk_scale * k_inv,
+                                    v_inv, r_p, HR, c.d_rel, Ly.rel_proj, extent, window, sink_p, W.o, HD, W.lg,
+                                    W.lg_cap, ns, g_s);
+            else
+                k::attn_prefill_f16(W.x16, HD, Ly.kc, Ly.vc, attn_kv_cap, c.H, c.KV, c.D, T, pos0, qk_scale, r_p, HR,
+                                    c.d_rel, Ly.rel_proj, extent, window, sink_p, W.o, HD, W.lg, W.lg_cap, ns, g_s);
+        };
+        auto run_old = [&] {
             if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
             for (int ts = 0; ts < T; ts += Work::kRelbRows) {
                 const int Tq = std::min(Work::kRelbRows, T - ts);
@@ -2047,6 +2066,31 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int vis, int T, int pos0, 
                                       pos0 + ts, qk_scale, W.relb, extent, window, sink_p + (size_t) ts * c.H,
                                       W.o + (size_t) ts * HD, HD, W.lg, W.lg_cap, ns, g_s);
             }
+        };
+        if (pa70) {
+        } else if (fa_new && fa_old && g_fa_prefill == 2) {
+            // IK2_FA_PREFILL=2: both on the same inputs, compared (stderr: the old output's largest |value|, the largest
+            // |new - old| over it, ||new - old|| / ||old||); the new one's output kept
+            const size_t n = (size_t) T * HD;
+            std::vector<float> a(n), b(n);
+            run_old();
+            CU(cudaMemcpyAsync(a.data(), W.o, n * 4, cudaMemcpyDeviceToHost, g_s));
+            run_new();
+            CU(cudaMemcpyAsync(b.data(), W.o, n * 4, cudaMemcpyDeviceToHost, g_s));
+            CU(cudaStreamSynchronize(g_s));
+            double mx = 0, md = 0, s2 = 0, d2 = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const double d = (double) b[i] - a[i];
+                mx = std::max(mx, (double) std::fabs(a[i])), md = std::max(md, std::fabs(d));
+                s2 += (double) a[i] * a[i], d2 += d * d;
+            }
+            std::fprintf(stderr, "fa-check layer %d (%s) T %d pos0 %d: max|old| %.3g, max|new-old|/max|old| %.3e, rel L2 %.3e\n",
+                         l, Ly.sliding ? "sliding" : "full", T, pos0, mx, md / std::max(mx, 1e-30),
+                         std::sqrt(d2 / std::max(s2, 1e-300)));
+        } else if (fa_new) {
+            run_new();
+        } else if (fa_old) {
+            run_old();
         } else
         for (int ts = 0; ts < T;) {
             const int k0_s = Ly.sliding ? std::max(0, pos0 + ts - c.window + 1) : 0;
@@ -2506,19 +2550,19 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int vis, int T, const uin
                         if (r >= 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, rc[r], 0));
                         R.eptr_h[ps][e] = X.slot_ptrs[e];
                         e_lo = std::min(e_lo, e), e_hi = std::max(e_hi, e);
-                        for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
-                            th[4 * nt + 3] = 0;
                     }
+                    int n_big = 0;
+                    nt += k::experts_rdna_tiles(W.cnt.data(), W.start.data(), used.data() + i0, b_end[b] - i0,
+                                                th + (size_t) 4 * nt0, &n_big);
                     if (nt == nt0) continue;
                     CU(cudaMemcpyAsync(R.tiles + (size_t) 4 * nt0, th + (size_t) 4 * nt0, (size_t) (nt - nt0) * 16,
                                        cudaMemcpyHostToDevice, g_s));
                     CU(cudaMemcpyAsync(R.eptr + e_lo, R.eptr_h[ps] + e_lo, (size_t) (e_hi - e_lo + 1) * sizeof(void*),
                                        cudaMemcpyHostToDevice, g_s));
-                    k::experts_rdna_gu(R.eptr, R.tiles + (size_t) 4 * nt0, nt - nt0, Ly.ty[0], Ly.eb[0], R.x16, C, F,
-                                       X.sg, X.su, c.gate_cap, c.up_cap, R.h16, g_s);
-                    k::experts_rdna_down(R.eptr, R.tiles + (size_t) 4 * nt0, nt - nt0, Ly.ty[2], Ly.eb[0] + Ly.eb[1],
-                                         R.h16, C, F, R.y32, g_s);
+                    k::experts_rdna_gu(R.eptr, R.tiles + (size_t) 4 * nt0, nt - nt0, n_big, Ly.ty[0], Ly.eb[0], R.x16,
+                                       C, F, X.sg, X.su, c.gate_cap, c.up_cap, R.h16, g_s);
+                    k::experts_rdna_down(R.eptr, R.tiles + (size_t) 4 * nt0, nt - nt0, n_big, Ly.ty[2],
+                                         Ly.eb[0] + Ly.eb[1], R.h16, C, F, R.y32, g_s);
                     if (cst != g_s)
                         for (int i = i0; i < b_end[b]; ++i)
                             if (X.miss_pos[used[i]] >= 0) CU(cudaEventRecord(rf[X.miss_pos[used[i]]], g_s));
@@ -2558,19 +2602,19 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int vis, int T, const uin
             if (n_miss > 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, X.miss_ev[n_batches - 1], 0));
             RdnaMoe& R = rdna_moe(S, c.E, C, F);
             int* th = R.tiles_h[ps];
-            int nt = 0;
+            std::vector<int> es;
             for (int e = 0; e < c.E; ++e) {
                 R.eptr_h[ps][e] = W.cnt[e] ? X.slot_ptrs[e] : nullptr;
-                for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
-                    th[4 * nt + 3] = 0;
+                if (W.cnt[e]) es.push_back(e);
             }
+            int n_big = 0;
+            const int nt = k::experts_rdna_tiles(W.cnt.data(), W.start.data(), es.data(), (int) es.size(), th, &n_big);
             CU(cudaMemcpyAsync(R.tiles, th, (size_t) nt * 16, cudaMemcpyHostToDevice, g_s));
             CU(cudaMemcpyAsync(R.eptr, R.eptr_h[ps], (size_t) c.E * sizeof(void*), cudaMemcpyHostToDevice, g_s));
             gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, R.x16);
-            k::experts_rdna_gu(R.eptr, R.tiles, nt, Ly.ty[0], Ly.eb[0], R.x16, C, F, X.sg, X.su, c.gate_cap,
+            k::experts_rdna_gu(R.eptr, R.tiles, nt, n_big, Ly.ty[0], Ly.eb[0], R.x16, C, F, X.sg, X.su, c.gate_cap,
                                c.up_cap, R.h16, g_s);
-            k::experts_rdna_down(R.eptr, R.tiles, nt, Ly.ty[2], Ly.eb[0] + Ly.eb[1], R.h16, C, F, R.y32, g_s);
+            k::experts_rdna_down(R.eptr, R.tiles, nt, n_big, Ly.ty[2], Ly.eb[0] + Ly.eb[1], R.h16, C, F, R.y32, g_s);
             k::moe_rows_combine(R.y32, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
             X.pf_layers[l % Work::kPfRing] = -1;
             return;
@@ -7122,6 +7166,7 @@ int main(int argc, char** argv) {
     }
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
+    if (getenv("IK2_FA_PREFILL")) g_fa_prefill = std::atoi(getenv("IK2_FA_PREFILL"));
 #ifdef MAYA_USE_HIP
     if (!k::attn_flash_available()) g_flash = false;   // (AMD: the fused prompt attention where its kernel is built)
 #endif

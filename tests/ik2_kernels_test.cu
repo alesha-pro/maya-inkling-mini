@@ -2068,6 +2068,259 @@ void test_attn_flash() {
     }
 }
 
+// attn_prefill_{f16,fp8} (gfx12's prompt attention, the relative bias computed in the kernel from r and proj) against
+// a double reference, FP16 and FP8 caches, linear and ring (positions far past the window: the ring wrapped several
+// times, its unused slots NaN), sliding windows and full layers, the bias's extent short and long, sinks, GQA 3,
+// splits (and empty ones), 9 to 1100 queries, up to ~4,600 keys.  The same inputs through the old path
+// (attn_flash_{f16,fp8} with the bias table computed here in F32) too: both errors printed, the new path's must be
+// within the tolerance and not worse than the old one's by more than a little.
+void test_attn_prefill() {
+    if (!k::attn_prefill_ok()) {
+        std::printf("skip attn_prefill (not a gfx12 HIP build)\n");
+        return;
+    }
+    const int H = 12, KV = 4, D = 128, DR = 16;
+    struct Case {
+        int Tq, qpos0, window, extent, kv_cap, n_split;
+        const char* name;
+    };
+    const Case cases[] = {
+        {130, 0, 1 << 30, 64, 0, 1, "from 0"},
+        {100, 300, 1 << 30, 64, 0, 3, "at 300, 3 splits"},
+        {77, 1500, 1 << 30, 200, 0, 7, "at 1500, 7 splits"},
+        {70, 2000, 256, 256, 400, 2, "ring 400, window 256, 2 splits"},
+        {9, 40, 1 << 30, 64, 0, 7, "9 queries, empty splits"},
+        {600, 3000, 1024, 1024, 1648, 1, "600 at 3000, ring 1648, window 1024"},
+        {520, 4100, 1 << 30, 1024, 0, 1, "520 at 4100, full, extent 1024"},
+        {1100, 2500, 1024, 1024, 2124, 1, "1100 at 2500, ring 2124, window 1024"},
+        {40, 5000, 1024, 1024, 1100, 4, "40 at 5000, ring 1100, 4 splits"},
+        {300, 700, 512, 128, 900, 1, "300 at 700, ring 900, window 512, extent 128"},
+        {200, 3000, 256, 1024, 600, 1, "200 at 3000, ring 600, window 256 < extent 1024"},
+        {150, 100, 1 << 30, 16, 0, 2, "150 at 100, extent 16, 2 splits"},
+        {2100, 1000, 1 << 30, 1024, 0, 1, "2100 at 1000, full, extent 1024"},
+    };
+    for (int fp8 = 0; fp8 < 2; ++fp8)
+        for (const Case& c : cases) {
+            const int n_pos = c.qpos0 + c.Tq;   // positions written so far
+            const int rows = c.kv_cap > 0 ? c.kv_cap : n_pos;
+            const float k_inv = fp8 ? 1.0f / 16.0f : 1.0f, v_inv = fp8 ? 1.0f / 32.0f : 1.0f;
+            std::vector<float> kf((size_t) rows * KV * D, NAN), vf((size_t) rows * KV * D, NAN);   // (by slot)
+            std::vector<uint16_t> k16, v16;
+            std::vector<uint8_t> k8, v8;
+            if (fp8) k8.assign((size_t) rows * KV * D, 0x7f), v8.assign((size_t) rows * KV * D, 0x7f);   // (NaN: unused)
+            else k16.assign((size_t) rows * KV * D, 0x7e00), v16.assign((size_t) rows * KV * D, 0x7e00);
+            for (int pos = 0; pos < n_pos; ++pos) {   // (a ring's slot: the last position written to it)
+                const size_t pr = (size_t) (c.kv_cap > 0 ? pos % c.kv_cap : pos) * KV * D;
+                for (int x = 0; x < KV * D; ++x) {
+                    if (fp8) {
+                        uint8_t bk = (uint8_t) (rng() & 0xFFu), bv = (uint8_t) (rng() & 0xFFu);
+                        if ((bk & 0x7F) >= 0x60) bk &= 0xDFu;   // (magnitudes under 32, as a clipped K times 16)
+                        if ((bv & 0x7F) >= 0x60) bv &= 0xDFu;
+                        k8[pr + x] = bk, v8[pr + x] = bv;
+                        kf[pr + x] = e4m3fn_to_f32_host(bk) * k_inv, vf[pr + x] = e4m3fn_to_f32_host(bv) * v_inv;
+                    } else {
+                        k16[pr + x] = f2h_host(frand(1.0f)), v16[pr + x] = f2h_host(frand(1.0f));
+                        kf[pr + x] = h2f_host(k16[pr + x]), vf[pr + x] = h2f_host(v16[pr + x]);
+                    }
+                }
+            }
+            const int q_ld = H * D + 64, r_ld = H * DR + 8, o_ld = H * D + 32;
+            auto qf = fvec((size_t) c.Tq * q_ld, fp8 ? 2.0f : 4.0f);
+            std::vector<uint16_t> q16(qf.size());
+            for (size_t i = 0; i < qf.size(); ++i) q16[i] = f2h_host(qf[i]);
+            auto r = fvec((size_t) c.Tq * r_ld, 0.6f), proj = fvec((size_t) c.extent * DR, 1.0f);
+            auto sink = fvec((size_t) c.Tq * H, 3.0f);
+            std::vector<float> bias((size_t) c.Tq * H * c.extent);   // (the old path's table, F32 of the double sum)
+            for (int i = 0; i < c.Tq; ++i)
+                for (int h = 0; h < H; ++h)
+                    for (int d = 0; d < c.extent; ++d) {
+                        double a = 0;
+                        for (int k = 0; k < DR; ++k)
+                            a += (double) r[(size_t) i * r_ld + h * DR + k] * proj[(size_t) d * DR + k];
+                        bias[((size_t) i * H + h) * c.extent + d] = (float) a;
+                    }
+            const float scale = 1.0f / std::sqrt((float) D);
+            void *dk = fp8 ? (void*) dev(k8) : (void*) dev(k16), *dv = fp8 ? (void*) dev(v8) : (void*) dev(v16);
+            uint16_t* dq = dev(q16);
+            float *dr = dev(r), *dp = dev(proj), *ds = dev(sink), *db = dev(bias);
+            float *dout = dev_n<float>((size_t) c.Tq * o_ld), *dold = dev_n<float>((size_t) c.Tq * o_ld);
+            const size_t scr = (size_t) 16 * (c.extent + 256) + (size_t) 8 * c.Tq * H * (D + 2);
+            float* dscr = dev_n<float>(scr);
+            if (fp8) {
+                k::attn_prefill_fp8(dq, q_ld, (const uint8_t*) dk, (const uint8_t*) dv, c.kv_cap, H, KV, D, c.Tq,
+                                    c.qpos0, scale * k_inv, v_inv, dr, r_ld, DR, dp, c.extent, c.window, ds, dout, o_ld,
+                                    dscr, scr, c.n_split, 0);
+                k::attn_flash_fp8(dq, q_ld, (const uint8_t*) dk, (const uint8_t*) dv, c.kv_cap, H, KV, D, c.Tq, c.qpos0,
+                                  scale * k_inv, v_inv, db, c.extent, c.window, ds, dold, o_ld, dscr, scr,
+                                  std::min(c.n_split, 16), 0);
+            } else {
+                k::attn_prefill_f16(dq, q_ld, (const uint16_t*) dk, (const uint16_t*) dv, c.kv_cap, H, KV, D, c.Tq,
+                                    c.qpos0, scale, dr, r_ld, DR, dp, c.extent, c.window, ds, dout, o_ld, dscr, scr,
+                                    c.n_split, 0);
+                k::attn_flash_f16(dq, q_ld, (const uint16_t*) dk, (const uint16_t*) dv, c.kv_cap, H, KV, D, c.Tq,
+                                  c.qpos0, scale, db, c.extent, c.window, ds, dold, o_ld, dscr, scr,
+                                  std::min(c.n_split, 16), 0);
+            }
+            const auto out = host(dout, (size_t) c.Tq * o_ld), old = host(dold, (size_t) c.Tq * o_ld);
+            std::vector<float> got, got_old;
+            std::vector<double> want;
+            for (int i = 0; i < c.Tq; ++i) {
+                // (the long cases: every 7th query and the first / last 70 - the blocks' edges and the ring's)
+                if (c.Tq > 200 && i % 7 && i >= 70 && i < c.Tq - 70) continue;
+                const int qp = c.qpos0 + i, lo = std::max(0, qp - c.window + 1);
+                for (int h = 0; h < H; ++h) {
+                    const int g = h / (H / KV);
+                    std::vector<double> l(qp + 1 - lo);
+                    double m = sink[(size_t) i * H + h];
+                    for (int kp = lo; kp <= qp; ++kp) {
+                        const size_t kr = ((size_t) (c.kv_cap > 0 ? kp % c.kv_cap : kp) * KV + g) * D;
+                        double a = 0;
+                        for (int d = 0; d < D; ++d) a += (double) h2f_host(q16[(size_t) i * q_ld + h * D + d]) * kf[kr + d];
+                        a *= scale;
+                        if (qp - kp < c.extent) {
+                            double b = 0;
+                            for (int k = 0; k < DR; ++k)
+                                b += (double) r[(size_t) i * r_ld + h * DR + k] * proj[(size_t) (qp - kp) * DR + k];
+                            a += b;
+                        }
+                        l[kp - lo] = a;
+                        m = std::max(m, a);
+                    }
+                    double sum = std::exp(sink[(size_t) i * H + h] - m);
+                    for (double a : l) sum += std::exp(a - m);
+                    std::vector<double> o(D, 0.0);
+                    for (int kp = lo; kp <= qp; ++kp) {
+                        const size_t kr = ((size_t) (c.kv_cap > 0 ? kp % c.kv_cap : kp) * KV + g) * D;
+                        const double p = std::exp(l[kp - lo] - m) / sum;
+                        for (int d = 0; d < D; ++d) o[d] += p * vf[kr + d];
+                    }
+                    for (int d = 0; d < D; ++d) {
+                        want.push_back(o[d]);
+                        got.push_back(out[(size_t) i * o_ld + h * D + d]);
+                        got_old.push_back(old[(size_t) i * o_ld + h * D + d]);
+                    }
+                }
+            }
+            double e_new = 0, e_old = 0, d_no = 0;
+            for (size_t i = 0; i < want.size(); ++i) {
+                e_new = std::max(e_new, std::fabs(got[i] - want[i]));
+                e_old = std::max(e_old, std::fabs(got_old[i] - want[i]));
+                d_no = std::max(d_no, (double) std::fabs(got[i] - got_old[i]));
+            }
+            char label[160];
+            std::snprintf(label, sizeof label, "prefill %s %s", fp8 ? "fp8" : "f16", c.name);
+            std::printf("     %s: max |err| new %.3g old %.3g, max |new - old| %.3g\n", label, e_new, e_old, d_no);
+            expect(label, got, want, 3e-3, 3e-4);
+            std::snprintf(label, sizeof label, "prefill %s %s: new no worse than old", fp8 ? "fp8" : "f16", c.name);
+            expect_true(label, e_new <= 1.5 * e_old + 1e-4);
+            for (void* p : {dk, dv, (void*) dq, (void*) dr, (void*) dp, (void*) ds, (void*) db, (void*) dout,
+                            (void*) dold, (void*) dscr})
+                cudaFree(p);
+        }
+}
+
+// IK2_TEST_PREFILL_BENCH=1: attn_prefill against attn_flash (its bias table given: the GEMM before it not timed) at the
+// model's shapes - 8192 queries of 24 heads (8 K / V heads), a sliding layer's ring and window and a full layer's
+// prefix - the milliseconds a call, FP8 and FP16 caches.
+void bench_attn_prefill() {
+    if (!k::attn_prefill_ok()) {
+        std::printf("skip bench (not a gfx12 HIP build)\n");
+        return;
+    }
+    const int H = 24, KV = 8, D = 128, DR = 16, T = 8192;
+    struct Case {
+        int qpos0, window, kv_cap;
+        const char* name;
+    };
+    const Case cases[] = {
+        {8192, 1024, 1024 + 8192, "sliding, 8192 at 8192"},
+        {0, 1 << 30, 0, "full, 8192 at 0"},
+        {8192, 1 << 30, 0, "full, 8192 at 8192"},
+    };
+    const int extent = 1024;
+    cudaEvent_t e0, e1;
+    CU(cudaEventCreate(&e0));
+    CU(cudaEventCreate(&e1));
+    for (int fp8 = 1; fp8 >= 0; --fp8)
+        for (const Case& c : cases) {
+            const int rows = c.kv_cap > 0 ? c.kv_cap : c.qpos0 + T;
+            const size_t kvn = (size_t) rows * KV * D;
+            std::vector<uint8_t> k8, v8;
+            std::vector<uint16_t> k16, v16;
+            if (fp8) {
+                k8.resize(kvn), v8.resize(kvn);
+                for (size_t i = 0; i < kvn; ++i) k8[i] = (uint8_t) (rng() & 0xDFu), v8[i] = (uint8_t) (rng() & 0xDFu);
+            } else {
+                k16.resize(kvn), v16.resize(kvn);
+                for (size_t i = 0; i < kvn; ++i) k16[i] = f2h_host(frand(1.0f)), v16[i] = f2h_host(frand(1.0f));
+            }
+            std::vector<uint16_t> q16((size_t) T * H * D);
+            for (auto& x : q16) x = f2h_host(frand(2.0f));
+            auto r = fvec((size_t) T * H * DR, 0.6f), proj = fvec((size_t) extent * DR, 1.0f), sink = fvec((size_t) T * H, 3.0f);
+            void *dk = fp8 ? (void*) dev(k8) : (void*) dev(k16), *dv = fp8 ? (void*) dev(v8) : (void*) dev(v16);
+            uint16_t* dq = dev(q16);
+            float *dr = dev(r), *dp = dev(proj), *ds = dev(sink), *dout = dev_n<float>((size_t) T * H * D);
+            float* db = dev_n<float>((size_t) 512 * H * extent);
+            const size_t scr = (size_t) 64 << 20;
+            float* dscr = dev_n<float>(scr);
+            const float scale = 1.0f / std::sqrt((float) D);
+            auto run_new = [&] {
+                const int ns = k::attn_prefill_splits(T, H, 1024, 64);
+                if (fp8)
+                    k::attn_prefill_fp8(dq, H * D, (const uint8_t*) dk, (const uint8_t*) dv, c.kv_cap, H, KV, D, T,
+                                        c.qpos0, scale / 16, 1.0f / 32, dr, H * DR, DR, dp, extent, c.window, ds, dout,
+                                        H * D, dscr, scr, ns, 0);
+                else
+                    k::attn_prefill_f16(dq, H * D, (const uint16_t*) dk, (const uint16_t*) dv, c.kv_cap, H, KV, D, T,
+                                        c.qpos0, scale, dr, H * DR, DR, dp, extent, c.window, ds, dout, H * D, dscr, scr,
+                                        ns, 0);
+            };
+            auto run_old = [&] {
+                for (int ts = 0; ts < T; ts += 512) {
+                    const int k_lo = c.window < (1 << 30) ? std::max(0, c.qpos0 + ts - c.window + 1) : 0;
+                    const int ns = k::attn_flash_splits(512, H, c.qpos0 + ts + 512 - k_lo, 64);
+                    if (fp8)
+                        k::attn_flash_fp8(dq + (size_t) ts * H * D, H * D, (const uint8_t*) dk, (const uint8_t*) dv,
+                                          c.kv_cap, H, KV, D, 512, c.qpos0 + ts, scale / 16, 1.0f / 32, db, extent,
+                                          c.window, ds + (size_t) ts * H, dout + (size_t) ts * H * D, H * D, dscr, scr,
+                                          ns, 0);
+                    else
+                        k::attn_flash_f16(dq + (size_t) ts * H * D, H * D, (const uint16_t*) dk, (const uint16_t*) dv,
+                                          c.kv_cap, H, KV, D, 512, c.qpos0 + ts, scale, db, extent, c.window,
+                                          ds + (size_t) ts * H, dout + (size_t) ts * H * D, H * D, dscr, scr, ns, 0);
+                }
+            };
+            double ms[2];
+            for (int which = 0; which < 2; ++which) {
+                auto run = [&] { which ? run_new() : run_old(); };
+                run();
+                CU(cudaDeviceSynchronize());
+                // (the fastest of 8 calls: the display shares this GPU, and a call it slowed is not the kernel's time)
+                ms[which] = 1e30;
+                for (int i = 0; i < (which ? 8 : 3); ++i) {
+                    CU(cudaEventRecord(e0, 0));
+                    run();
+                    CU(cudaEventRecord(e1, 0));
+                    CU(cudaEventSynchronize(e1));
+                    float t = 0;
+                    CU(cudaEventElapsedTime(&t, e0, e1));
+                    ms[which] = std::min(ms[which], (double) t);
+                }
+            }
+            // (the FLOPs: QK^T and PV over each query's keys)
+            double pairs = 0;
+            for (int i = 0; i < T; ++i) {
+                const int qp = c.qpos0 + i;
+                pairs += std::min(qp + 1, c.window);
+            }
+            const double tf = pairs * H * D * 4 / 1e12;
+            std::printf("bench %s %-22s old %7.2f ms (%5.1f TFLOPS)   new %7.2f ms (%5.1f TFLOPS)\n", fp8 ? "fp8" : "f16",
+                        c.name, ms[0], tf / (ms[0] / 1e3), ms[1], tf / (ms[1] / 1e3));
+            for (void* p : {dk, dv, (void*) dq, (void*) dr, (void*) dp, (void*) ds, (void*) dout, (void*) db, (void*) dscr})
+                cudaFree(p);
+        }
+}
+
 void test_round2_fused() {
     // 1. rms_f16: (with/without w) x (y16+y32, y16-only, y32-only) + unaligned/non-mult4 tail
     {
@@ -3057,6 +3310,179 @@ void test_round6() {
 #ifdef MAYA_USE_HIP
 // AMD: the grouped prompt experts on the matrix cores (ik2_rdna.inc) against double references - rows grouped by
 // expert (37 = a tile of 32 and one of 5, 1, 6), gate / up + SwiGLU (FP16 out), down, each token's picks summed
+// The tiles of up to 256 rows (experts_rdna_tiles' n_big ones): the same bits as every row in a 32-row tile (the old
+// launch, which test_experts_rdna holds to the reference) - experts of 1 .. 1000 rows, each block type.
+void test_experts_rdna_tiles() {
+    const int cnt[] = {1, 15, 32, 33, 64, 100, 128, 1000, 0, 129, 160, 161};
+    const int E = (int) (sizeof cnt / sizeof cnt[0]);
+    const float gcap = 4.0f, ucap = 25.0f;
+    struct Case {
+        int tg, td, C, F;
+        const char* nm;
+    };
+    const Case cases[] = {
+        {k::kNVFP4, k::kNVFP4, 512, 256, "NVFP4"},
+        {k::kQ8_0, k::kQ8_0, 256, 384, "Q8_0"},
+        {k::kIQ2_XXS, k::kIQ1_S, 512, 256, "IQ2_XXS / IQ1_S"},
+        {k::kIQ2_XS, k::kIQ2_XXS, 512, 256, "IQ2_XS / IQ2_XXS"},
+        {k::kIQ1_M, k::kNVFP4, 512, 256, "IQ1_M / NVFP4"},
+        {k::kIQ1_S, k::kQ8_0, 512, 256, "IQ1_S / Q8_0"},
+        {k::kIQ2_XXS, k::kIQ1_M, 512, 512, "IQ2_XXS / IQ1_M"},
+    };
+    std::vector<int> start(E), es;
+    int rows = 0;
+    for (int e = 0; e < E; ++e) {
+        start[e] = rows, rows += cnt[e];
+        if (cnt[e]) es.push_back(e);
+    }
+    for (const Case& cs : cases) {
+        const int C = cs.C, F = cs.F, tg = cs.tg, td = cs.td;
+        if (!k::experts_rdna_available(tg, tg, td, C, F)) {
+            std::printf("skip experts_rdna tiles %s: not this GPU\n", cs.nm);
+            continue;
+        }
+        auto g = rand_blocks(tg, (size_t) E * F * C), u = rand_blocks(tg, (size_t) E * F * C),
+             d = rand_blocks(td, (size_t) E * C * F);
+        const size_t eb0 = g.size() / E, eb1 = u.size() / E, eb2 = d.size() / E;
+        const size_t slot = (eb0 + eb1 + eb2 + 255) / 256 * 256;
+        std::vector<uint8_t> pool(slot * E);
+        for (int e = 0; e < E; ++e) {
+            std::memcpy(pool.data() + e * slot, g.data() + e * eb0, eb0);
+            std::memcpy(pool.data() + e * slot + eb0, u.data() + e * eb1, eb1);
+            std::memcpy(pool.data() + e * slot + eb0 + eb1, d.data() + e * eb2, eb2);
+        }
+        uint8_t* dpool = dev(pool);
+        std::vector<const uint8_t*> eptr(E);
+        for (int e = 0; e < E; ++e) eptr[e] = dpool + e * slot;
+        auto** deptr = dev(eptr);
+        std::vector<int> t32;   // (every row in a 32-row tile)
+        for (int e = 0; e < E; ++e)
+            for (int m0 = 0; m0 < cnt[e]; m0 += 32) t32.insert(t32.end(), {e, start[e] + m0, std::min(32, cnt[e] - m0), 0});
+        std::vector<int> tb((size_t) 4 * (rows / 32 + E));
+        int n_big = 0;
+        const int ntb = k::experts_rdna_tiles(cnt, start.data(), es.data(), (int) es.size(), tb.data(), &n_big);
+        int covered = 0, bad_tile = 0;   // (the tiles cover each row once, all of up to 256 rows)
+        std::vector<int> seen(rows, 0);
+        for (int t = 0; t < ntb; ++t) {
+            const int e = tb[4 * t], r0 = tb[4 * t + 1], nr = tb[4 * t + 2];
+            if (nr < 1 || nr > (t < n_big ? 256 : 32) || n_big != ntb || r0 < start[e] ||
+                r0 + nr > start[e] + cnt[e])
+                ++bad_tile;
+            for (int r = r0; r < r0 + nr && r < rows; ++r) ++seen[r], ++covered;
+        }
+        for (int r = 0; r < rows; ++r) bad_tile += seen[r] != 1;
+        char name[112];
+        std::snprintf(name, sizeof name, "experts_rdna_tiles %s: %d tiles (%d of up to 256 rows) cover %d rows once", cs.nm,
+                      ntb, n_big, rows);
+        expect_true(name, bad_tile == 0 && covered == rows && n_big > 0);
+        int* dt32 = dev(t32);
+        int* dtb = dev(std::vector<int>(tb.begin(), tb.begin() + 4 * ntb));
+        std::vector<uint16_t> x16((size_t) rows * C);
+        for (auto& v : x16) v = f2h_host(frand(2.0f));
+        auto sg = fvec(rows, 1.5f), su = fvec(rows, 1.5f);
+        uint16_t *dx = dev(x16), *dh1 = dev_n<uint16_t>((size_t) rows * F), *dh2 = dev_n<uint16_t>((size_t) rows * F);
+        float *dsg = dev(sg), *dsu = dev(su), *dy1 = dev_n<float>((size_t) rows * C), *dy2 = dev_n<float>((size_t) rows * C);
+        const int n32 = (int) t32.size() / 4;
+        k::experts_rdna_gu(deptr, dt32, n32, 0, tg, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh1, 0);
+        k::experts_rdna_gu(deptr, dtb, ntb, n_big, tg, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh2, 0);
+        k::experts_rdna_down(deptr, dt32, n32, 0, td, eb0 + eb1, dh1, C, F, dy1, 0);
+        k::experts_rdna_down(deptr, dtb, ntb, n_big, td, eb0 + eb1, dh1, C, F, dy2, 0);
+        CU(cudaDeviceSynchronize());
+        const auto h1 = host(dh1, (size_t) rows * F), h2 = host(dh2, (size_t) rows * F);
+        const auto y1 = host(dy1, (size_t) rows * C), y2 = host(dy2, (size_t) rows * C);
+        size_t hd = 0, yd = 0;
+        for (size_t i = 0; i < h1.size(); ++i) hd += h1[i] != h2[i];
+        for (size_t i = 0; i < y1.size(); ++i) yd += std::memcmp(&y1[i], &y2[i], 4) != 0;
+        std::snprintf(name, sizeof name, "experts_rdna_gu %s, 256-row tiles = 32-row tiles bit for bit (%zu differ)",
+                      cs.nm, hd);
+        expect_true(name, hd == 0);
+        std::snprintf(name, sizeof name, "experts_rdna_down %s, 256-row tiles = 32-row tiles bit for bit (%zu differ)",
+                      cs.nm, yd);
+        expect_true(name, yd == 0);
+        for (void* p : {(void*) dpool, (void*) deptr, (void*) dt32, (void*) dtb, (void*) dx, (void*) dh1, (void*) dh2,
+                        (void*) dsg, (void*) dsu, (void*) dy1, (void*) dy2})
+            cudaFree(p);
+    }
+}
+
+// The model's shapes (Inkling 2 Mini: C 2304, F 1152, 128 experts, 8 picks of an 8192-token chunk), one layer's gate /
+// up and down: 32-row tiles against experts_rdna_tiles' (IK2_TEST_RDNA_BENCH=1)
+void bench_experts_rdna() {
+    constexpr int C = 2304, F = 1152, E = 128, T = 8192, KP = 8, ND = 8;   // (ND distinct experts' bytes, copied to all)
+    if (!k::experts_rdna_available(k::kNVFP4, k::kNVFP4, k::kNVFP4, C, F)) {
+        std::printf("skip bench experts_rdna: not this GPU\n");
+        return;
+    }
+    // the rows an expert: a skewed draw (a few busy experts, a long tail), T * KP in all
+    std::vector<int> cnt(E), start(E), es;
+    {
+        std::vector<double> wt(E);
+        double sw = 0;
+        for (int e = 0; e < E; ++e) sw += wt[e] = 1.0 / (1.0 + 0.04 * ((e * 37) % E));
+        int rows = 0;
+        for (int e = 0; e < E; ++e) rows += cnt[e] = (int) (T * KP * wt[e] / sw);
+        cnt[0] += T * KP - rows;
+    }
+    int rows = 0;
+    for (int e = 0; e < E; ++e) start[e] = rows, rows += cnt[e], es.push_back(e);
+    std::printf("bench experts_rdna: %d rows, experts of %d .. %d rows\n", rows, *std::min_element(cnt.begin(), cnt.end()),
+                *std::max_element(cnt.begin(), cnt.end()));
+    std::vector<int> t32;
+    for (int e = 0; e < E; ++e)
+        for (int m0 = 0; m0 < cnt[e]; m0 += 32) t32.insert(t32.end(), {e, start[e] + m0, std::min(32, cnt[e] - m0), 0});
+    std::vector<int> tb((size_t) 4 * (rows / 32 + E));
+    int n_big = 0;
+    const int ntb = k::experts_rdna_tiles(cnt.data(), start.data(), es.data(), E, tb.data(), &n_big);
+    int* dt32 = dev(t32);
+    int* dtb = dev(std::vector<int>(tb.begin(), tb.begin() + 4 * ntb));
+    std::vector<uint16_t> x16((size_t) rows * C);
+    for (auto& v : x16) v = f2h_host(frand(1.0f));
+    uint16_t *dx = dev(x16), *dh = dev_n<uint16_t>((size_t) rows * F);
+    float *dsg = dev(fvec(rows, 1.0f)), *dsu = dev(fvec(rows, 1.0f)), *dy = dev_n<float>((size_t) rows * C);
+    cudaEvent_t e0, e1;
+    CU(cudaEventCreate(&e0));
+    CU(cudaEventCreate(&e1));
+    auto time = [&](auto&& f) {
+        f();
+        CU(cudaEventRecord(e0));
+        for (int i = 0; i < 5; ++i) f();
+        CU(cudaEventRecord(e1));
+        CU(cudaEventSynchronize(e1));
+        float ms = 0;
+        CU(cudaEventElapsedTime(&ms, e0, e1));
+        return ms / 5;
+    };
+    for (int ty : {k::kNVFP4, k::kQ8_0}) {
+        auto g = rand_blocks(ty, (size_t) ND * F * C), u = rand_blocks(ty, (size_t) ND * F * C),
+             d = rand_blocks(ty, (size_t) ND * C * F);
+        const size_t eb0 = g.size() / ND, eb1 = u.size() / ND, eb2 = d.size() / ND;
+        const size_t slot = (eb0 + eb1 + eb2 + 255) / 256 * 256;
+        std::vector<uint8_t> one(slot * ND);
+        for (int e = 0; e < ND; ++e) {
+            std::memcpy(one.data() + e * slot, g.data() + e * eb0, eb0);
+            std::memcpy(one.data() + e * slot + eb0, u.data() + e * eb1, eb1);
+            std::memcpy(one.data() + e * slot + eb0 + eb1, d.data() + e * eb2, eb2);
+        }
+        uint8_t* dpool = dev_n<uint8_t>(slot * E);
+        for (int e = 0; e < E; e += ND)
+            CU(cudaMemcpy(dpool + e * slot, one.data(), slot * ND, cudaMemcpyHostToDevice));
+        std::vector<const uint8_t*> eptr(E);
+        for (int e = 0; e < E; ++e) eptr[e] = dpool + e * slot;
+        auto** deptr = dev(eptr);
+        const double fl = 2.0 * rows * (2.0 * F * C + (double) C * F);
+        const float gu0 = time([&] { k::experts_rdna_gu(deptr, dt32, (int) t32.size() / 4, 0, ty, eb0, dx, C, F, dsg, dsu, 4, 25, dh, 0); });
+        const float dn0 = time([&] { k::experts_rdna_down(deptr, dt32, (int) t32.size() / 4, 0, ty, eb0 + eb1, dh, C, F, dy, 0); });
+        const float gu1 = time([&] { k::experts_rdna_gu(deptr, dtb, ntb, n_big, ty, eb0, dx, C, F, dsg, dsu, 4, 25, dh, 0); });
+        const float dn1 = time([&] { k::experts_rdna_down(deptr, dtb, ntb, n_big, ty, eb0 + eb1, dh, C, F, dy, 0); });
+        std::printf("bench experts_rdna %-6s 32-row: gu %7.2f ms down %7.2f ms (%5.1f TFLOPS)   tiles (%d of %d big): gu %7.2f ms "
+                    "down %7.2f ms (%5.1f TFLOPS)\n",
+                    ty == k::kNVFP4 ? "NVFP4" : "Q8_0", gu0, dn0, fl / (gu0 + dn0) * 1e-9, n_big, ntb, gu1, dn1,
+                    fl / (gu1 + dn1) * 1e-9);
+        cudaFree(dpool), cudaFree(deptr);
+    }
+    for (void* p : {(void*) dt32, (void*) dtb, (void*) dx, (void*) dh, (void*) dsg, (void*) dsu, (void*) dy}) cudaFree(p);
+}
+
 void test_experts_rdna() {
     const int E = 3, cnt[E] = {37, 1, 6};
     const float gcap = 4.0f, ucap = 25.0f;
@@ -3113,8 +3539,8 @@ void test_experts_rdna() {
         uint16_t *dx = dev(x16), *dh = dev_n<uint16_t>((size_t) rows * F);
         float *dsg = dev(sg), *dsu = dev(su), *dy = dev_n<float>((size_t) rows * C);
         const int nt = (int) tiles.size() / 4;
-        k::experts_rdna_gu(deptr, dtiles, nt, tg, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh, 0);
-        k::experts_rdna_down(deptr, dtiles, nt, td, eb0 + eb1, dh, C, F, dy, 0);
+        k::experts_rdna_gu(deptr, dtiles, nt, 0, tg, eb0, dx, C, F, dsg, dsu, gcap, ucap, dh, 0);
+        k::experts_rdna_down(deptr, dtiles, nt, 0, td, eb0 + eb1, dh, C, F, dy, 0);
         const auto h16 = host(dh, (size_t) rows * F);
         std::vector<float> hgot(h16.size());
         for (size_t i = 0; i < h16.size(); ++i) hgot[i] = h2f_host(h16[i]);
@@ -3180,8 +3606,8 @@ void test_experts_rdna() {
             CU(cudaMemcpy(deptr16, eptr16.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
             uint16_t* dh2 = dev_n<uint16_t>((size_t) rows * F);
             float* dy2 = dev_n<float>((size_t) rows * C);
-            k::experts_rdna_gu(deptr16, dtiles, nt, k::kRdnaF16Rows, n0 * 2, dx, C, F, dsg, dsu, gcap, ucap, dh2, 0);
-            k::experts_rdna_down(deptr16, dtiles, nt, k::kRdnaF16Rows, n0 * 4, dh, C, F, dy2, 0);
+            k::experts_rdna_gu(deptr16, dtiles, nt, 0, k::kRdnaF16Rows, n0 * 2, dx, C, F, dsg, dsu, gcap, ucap, dh2, 0);
+            k::experts_rdna_down(deptr16, dtiles, nt, 0, k::kRdnaF16Rows, n0 * 4, dh, C, F, dy2, 0);
             const auto h2 = host(dh2, (size_t) rows * F);
             const auto y1 = host(dy, (size_t) rows * C), y2 = host(dy2, (size_t) rows * C);
             std::snprintf(name, sizeof name, "experts_rdna_gu %s = over decode_f16's rows, bit for bit", nm);
@@ -4146,6 +4572,27 @@ int main() {
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (getenv("IK2_TEST_PREFILL_BENCH")) {   // (the prompt attention's speed, attn_prefill and attn_flash)
+        bench_attn_prefill();
+        return 0;
+    }
+    if (getenv("IK2_TEST_PREFILL_ONLY")) {   // (the prompt attention's checks alone)
+        test_attn_prefill();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+#ifdef MAYA_USE_HIP
+    if (getenv("IK2_TEST_RDNA_BENCH")) {   // (the prompt experts' speed at the model's shapes)
+        bench_experts_rdna();
+        return 0;
+    }
+    if (getenv("IK2_TEST_RDNA_ONLY")) {   // (the prompt experts' checks alone)
+        test_experts_rdna();
+        test_experts_rdna_tiles();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (getenv("IK2_TEST_IQ_ONLY")) {
         test_experts_iq_mma();
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
@@ -4180,12 +4627,14 @@ int main() {
     test_experts_mma();
 #ifdef MAYA_USE_HIP
     test_experts_rdna();
+    test_experts_rdna_tiles();
 #endif
     test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
     test_window_launches();
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
     test_repack_q8p();
     test_experts_iq_mma();
+    test_attn_prefill();   // (after the rest: its random data leaves theirs as it was)
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
