@@ -7513,6 +7513,271 @@ experts_block_down_q8_kernel(const uint8_t* const* __restrict__ blob, const int*
     }
 }
 
+#ifdef MAYA_USE_HIP
+// ---- a verify window's grouped experts and dense tiles on gfx12's matrix cores in the hardware's own layout
+// (IK2_BLOCK_WMMA, IK2_Q8_TILE_WMMA; RDNA 4 only).  experts_block_*_kernel and q8_mma_tile above build m16n8k16
+// fragments, and on AMD every mma16816 is that product gathered by ~48 shuffles and summed with FMAs - the shuffles,
+// not the weights' bytes, set their time.  These take v_wmma_f32_16x16x16_f16 as the hardware lays it out on gfx12:
+// lane l holds A [l % 16][8 (l / 16) + j] and B [8 (l / 16) + j][l % 16], j = 0 .. 7, and D [8 (l / 16) + i][l % 16]
+// - a lane reads 8 consecutive k of one weight row and 8 of one input row, no shuffles, and an expert's rows are read
+// once for every member of its group.  Each 16-value product is the WMMA's, so the sums are not the emulated
+// mma16816's to the bit: the window's experts and tiles are a few FP32 ulps off the old kernels' (IK2_BLOCK_EXACT=0
+// only; the exact window takes the token kernels).
+typedef _Float16 ik2_wh8 __attribute__((ext_vector_type(8)));
+typedef float ik2_wf8 __attribute__((ext_vector_type(8)));
+union ik2_wfrag {
+    uint32_t u[4];
+    ik2_wh8 h;
+};
+__device__ __forceinline__ ik2_wf8 ik2_wmma12(ik2_wh8 a, ik2_wh8 b, ik2_wf8 c) {
+#if defined(__GFX12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void) a, (void) b;
+    __builtin_trap();   // (never launched: the host takes these on a gfx12 GPU only)
+    return c;
+#endif
+}
+// a lane's 8 consecutive values of an NVFP4 sub-block (16 values: byte i's low nibble value i, its high nibble value
+// i + 8): the low nibbles of its 8 bytes for the lane's half n = 0, the high ones for n = 1, times the sub-block's
+// scale (exact in FP16, as nv_pair_h2's)
+__device__ __forceinline__ void ik2_nv_wfrag(ik2_wfrag& A, uint2 q, int n, uint32_t scale) {
+    const uint32_t w[4] = {q.x & 0xFFFFu, q.x >> 16, q.y & 0xFFFFu, q.y >> 16};
+#pragma unroll
+    for (int p = 0; p < 4; ++p) A.u[p] = nv_pair_h2(n ? (w[p] >> 4) : w[p], scale);
+}
+__device__ __forceinline__ void ik2_wfrag_ld(ik2_wfrag& B, const uint16_t* p, bool live) {   // 8 FP16 (16-byte aligned)
+    if (live) {
+        const uint4 v = *(const uint4*) p;
+        B.u[0] = v.x, B.u[1] = v.y, B.u[2] = v.z, B.u[3] = v.w;
+    } else {
+        B.u[0] = B.u[1] = B.u[2] = B.u[3] = 0u;
+    }
+}
+// gate | up: 16 A rows = 8 gate rows and the same 8 of up; B column c = member c / 2's limb c % 2 (<= 8 members fill
+// the 16 columns); h [slot][F] = SwiGLU of the limbs' sum, the warps' partials summed in order
+template <int SPLIT>
+__global__ void __launch_bounds__(SPLIT * 32)
+experts_block_gu_wmma_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                             const int* __restrict__ tok_g, const int* __restrict__ row_g, size_t off_up, int C,
+                             int F, const uint16_t* __restrict__ limbs, const float* __restrict__ sg,
+                             const float* __restrict__ su, float gcap, float ucap, uint16_t* h) {
+    __shared__ float part[SPLIT][16 * 16];
+    const int grp = blockIdx.y, nm = n_g[grp];
+    if (nm <= 0 || (uintptr_t) blob[grp] <= 1u) return;   // (two GPUs: a group the other GPU runs)
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, n = lane >> 4, c = lane & 15;
+    const int r0 = blockIdx.x * 8;
+    const size_t stride = (size_t) (C / 64) * 36;
+    const uint8_t* ap = blob[grp] + (c < 8 ? 0 : off_up) + (size_t) (r0 + (c & 7)) * stride;
+    const int mem = c >> 1;
+    const bool live = mem < nm;
+    const uint16_t* bp = limbs + ((size_t) (live ? tok_g[grp * kGroupMax + mem] : 0) * 2 + (c & 1)) * C + 8 * n;
+    ik2_wfrag A, B;
+    ik2_wf8 d;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) d[i] = 0.0f;
+    const int nk = C / 64;
+    for (int k = split; k < nk; k += SPLIT) {
+        const uint32_t s0 = __ldg((const uint32_t*) ap + (size_t) k * 9);
+#pragma unroll
+        for (int t16 = 0; t16 < 4; ++t16) {
+            ik2_nv_wfrag(A, *(const uint2*) (ap + (size_t) k * 36 + 4 + 8 * t16), n, ue4m3_h2((s0 >> (8 * t16)) & 0xFFu));
+            ik2_wfrag_ld(B, bp + (size_t) k * 64 + 16 * t16, live);
+            d = ik2_wmma12(A.h, B.h, d);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part[split][(8 * n + i) * 16 + c] = d[i];   // ([weight row][column])
+    __syncthreads();
+    if (threadIdx.x < 64) {
+        const int r = threadIdx.x & 7, m = threadIdx.x >> 3;
+        if (m < nm) {
+            float tot = 0.0f, totu = 0.0f;
+#pragma unroll
+            for (int w = 0; w < SPLIT; ++w) {
+                tot += part[w][r * 16 + 2 * m] + part[w][r * 16 + 2 * m + 1];   // (hi + lo limbs)
+                totu += part[w][(r + 8) * 16 + 2 * m] + part[w][(r + 8) * 16 + 2 * m + 1];
+            }
+            const int slot = row_g[grp * kGroupMax + m];
+            const float g = tot * (sg ? sg[slot] : 1.0f), u = totu * (su ? su[slot] : 1.0f);
+            h[(size_t) slot * F + r0 + r] =
+                f2h(gcap * tanhf(g / gcap) * (1.f / (1.f + expf(-g))) * ucap * tanhf(u / ucap));
+        }
+    }
+}
+// down: 16 A rows; B column c = member c's h row (columns 8 .. 15 zero); y [slot][C]
+template <int SPLIT>
+__global__ void __launch_bounds__(SPLIT * 32)
+experts_block_down_wmma_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                               const int* __restrict__ row_g, size_t off_down, int C, int F,
+                               const uint16_t* __restrict__ h, float* y) {
+    __shared__ float part[SPLIT][16 * 16];
+    const int grp = blockIdx.y, nm = n_g[grp];
+    if (nm <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, n = lane >> 4, c = lane & 15;
+    const int r0 = blockIdx.x * 16;
+    const size_t stride = (size_t) (F / 64) * 36;
+    const uint8_t* ap = blob[grp] + off_down + (size_t) (r0 + c) * stride;
+    const bool live = c < nm;
+    const uint16_t* bp = h + (size_t) (live ? row_g[grp * kGroupMax + c] : 0) * F + 8 * n;
+    ik2_wfrag A, B;
+    ik2_wf8 d;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) d[i] = 0.0f;
+    const int nk = F / 64;
+    for (int k = split; k < nk; k += SPLIT) {
+        const uint32_t s0 = __ldg((const uint32_t*) ap + (size_t) k * 9);
+#pragma unroll
+        for (int t16 = 0; t16 < 4; ++t16) {
+            ik2_nv_wfrag(A, *(const uint2*) (ap + (size_t) k * 36 + 4 + 8 * t16), n, ue4m3_h2((s0 >> (8 * t16)) & 0xFFu));
+            ik2_wfrag_ld(B, bp + (size_t) k * 64 + 16 * t16, live);
+            d = ik2_wmma12(A.h, B.h, d);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part[split][(8 * n + i) * 16 + c] = d[i];
+    __syncthreads();
+    for (int j = threadIdx.x; j < 16 * kGroupMax; j += SPLIT * 32) {
+        const int r = j & 15, m = j >> 4;
+        if (m < nm) {
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < SPLIT; ++w) tot += part[w][r * 16 + m];
+            y[(size_t) row_g[grp * kGroupMax + m] * C + r0 + r] = tot;
+        }
+    }
+}
+// Q8_0 (a 34-byte block: the FP16 scale, 32 int8) the other way round, so that a lane owns ONE weight row and with it
+// one scale a block: A the members' inputs (row c = member / limb c), B the weights (column = weight row lane % 16),
+// D [column][weight row].  A block's two 16-value steps go into a sum of their own (int8 exact in FP16, its products
+// with the FP16 input exact in FP32), scaled by the row's block scale in FP32 - experts_block_*_q8_kernel's
+// arithmetic up to the order of the sums.
+__device__ __forceinline__ void ik2_q8_wfrag(ik2_wfrag& W, const uint16_t* p) {   // 8 int8 (2-byte aligned) -> FP16
+#pragma unroll
+    for (int i = 0; i < 4; ++i) W.u[i] = q8_pair(__ldg(p + i));
+}
+template <bool Gate, int SPLIT>
+__global__ void __launch_bounds__(SPLIT * 32)
+experts_block_q8_wmma_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                             const int* __restrict__ tok_g, const int* __restrict__ row_g, size_t off, int C, int F,
+                             const uint16_t* __restrict__ x, const float* __restrict__ sg,
+                             const float* __restrict__ su, float gcap, float ucap, uint16_t* h, float* y) {
+    __shared__ float part[SPLIT][16 * 16];
+    const int grp = blockIdx.y, nm = n_g[grp];
+    if (nm <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, n = lane >> 4, c = lane & 15;
+    const int K = Gate ? C : F;
+    const int r0 = blockIdx.x * (Gate ? 8 : 16);
+    const size_t stride = (size_t) (K / 32) * 34;
+    const uint8_t* wp = Gate ? blob[grp] + (c < 8 ? 0 : off) + (size_t) (r0 + (c & 7)) * stride
+                             : blob[grp] + off + (size_t) (r0 + c) * stride;
+    const int mem = Gate ? c >> 1 : c;
+    const bool live = mem < nm;
+    const uint16_t* xp = (Gate ? x + ((size_t) (live ? tok_g[grp * kGroupMax + mem] : 0) * 2 + (c & 1)) * C
+                               : x + (size_t) (live ? row_g[grp * kGroupMax + mem] : 0) * F) + 8 * n;
+    ik2_wfrag X, W;
+    ik2_wf8 acc;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    const int nk = K / 32;
+    for (int k = split; k < nk; k += SPLIT) {
+        const uint16_t* bk = (const uint16_t*) (wp + (size_t) k * 34);
+        const float sc = h2f(__ldg(bk));
+        ik2_wf8 bs;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) bs[i] = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            ik2_q8_wfrag(W, bk + 1 + 8 * s + 4 * n);
+            ik2_wfrag_ld(X, xp + (size_t) k * 32 + 16 * s, live);
+            bs = ik2_wmma12(X.h, W.h, bs);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] += sc * bs[i];
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part[split][(8 * n + i) * 16 + c] = acc[i];   // ([column][weight row])
+    __syncthreads();
+    if constexpr (Gate) {
+        if (threadIdx.x < 64) {
+            const int r = threadIdx.x & 7, m = threadIdx.x >> 3;
+            if (m < nm) {
+                float tot = 0.0f, totu = 0.0f;
+#pragma unroll
+                for (int w = 0; w < SPLIT; ++w) {
+                    tot += part[w][(2 * m) * 16 + r] + part[w][(2 * m + 1) * 16 + r];
+                    totu += part[w][(2 * m) * 16 + r + 8] + part[w][(2 * m + 1) * 16 + r + 8];
+                }
+                const int slot = row_g[grp * kGroupMax + m];
+                const float g = tot * (sg ? sg[slot] : 1.0f), u = totu * (su ? su[slot] : 1.0f);
+                h[(size_t) slot * F + r0 + r] =
+                    f2h(gcap * tanhf(g / gcap) * (1.f / (1.f + expf(-g))) * ucap * tanhf(u / ucap));
+            }
+        }
+    } else {
+        for (int j = threadIdx.x; j < 16 * kGroupMax; j += SPLIT * 32) {
+            const int r = j & 15, m = j >> 4;
+            if (m < nm) {
+                float tot = 0.0f;
+#pragma unroll
+                for (int w = 0; w < SPLIT; ++w) tot += part[w][m * 16 + r];
+                y[(size_t) row_g[grp * kGroupMax + m] * C + r0 + r] = tot;
+            }
+        }
+    }
+}
+// q8_tile (planar Q8_0 times x [T][K] FP16) the same way: A the tokens (16 a tile), B the weights (16 rows a tile),
+// so a lane owns one weight row and one scale a 32-value block.  A block's two 16-value steps go into a sum of their
+// own that the row's scale multiplies in FP32 (q8_mma_tile rounds the scaled weight to FP16 first; mv_q8p, the
+// one-token path, does not).  Lane half n takes values 16 n + 8 s .. + 7 of the block in step s - one 16-byte load a
+// block; A and B take the same k, so only the order of the sums inside a block changes.
+template <int SPLIT>
+__global__ void __launch_bounds__(SPLIT * 32)
+q8_wmma_tile_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int N, int K,
+                    const uint16_t* __restrict__ x, int T, float* out, int ldy) {
+    __shared__ float part[SPLIT][16 * 16];
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5, n = lane >> 4, c = lane & 15;
+    const int r0 = blockIdx.x * 16, t0 = blockIdx.y * 16;
+    const int row = min(r0 + c, N - 1), tok = t0 + c;
+    const bool live = tok < T;
+    const int nb = K >> 5;
+    const int8_t* qr = q + (size_t) row * K + 16 * n;
+    const uint16_t* dr = d + (size_t) row * nb;
+    const uint16_t* xr = x + (size_t) (live ? tok : 0) * K + 16 * n;
+    ik2_wfrag X0, X1, W0, W1;
+    ik2_wf8 acc;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    for (int kb = split; kb < nb; kb += SPLIT) {
+        const uint4 w = __ldg((const uint4*) (qr + (size_t) kb * 32));
+        const float sc = h2f(__ldg(dr + kb));
+        ik2_wfrag_ld(X0, xr + (size_t) kb * 32, live);
+        ik2_wfrag_ld(X1, xr + (size_t) kb * 32 + 8, live);
+        W0.u[0] = q8_pair(w.x), W0.u[1] = q8_pair(w.x >> 16), W0.u[2] = q8_pair(w.y), W0.u[3] = q8_pair(w.y >> 16);
+        W1.u[0] = q8_pair(w.z), W1.u[1] = q8_pair(w.z >> 16), W1.u[2] = q8_pair(w.w), W1.u[3] = q8_pair(w.w >> 16);
+        ik2_wf8 bs;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) bs[i] = 0.0f;
+        bs = ik2_wmma12(X0.h, W0.h, bs);
+        bs = ik2_wmma12(X1.h, W1.h, bs);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] += sc * bs[i];
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part[split][(8 * n + i) * 16 + c] = acc[i];   // ([token][weight row])
+    __syncthreads();
+    for (int j = threadIdx.x; j < 256; j += SPLIT * 32) {
+        const int tk = t0 + (j >> 4), r = r0 + (j & 15);
+        if (tk < T && r < N) {
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < SPLIT; ++w) v += part[w][j];
+            out[(size_t) tk * ldy + r] = v;
+        }
+    }
+}
+#endif   // MAYA_USE_HIP
+
 // ---- IQ / Q2_0 experts on the tensor cores (sm_75+, exact FP16 weight decode + FP32 per-sub-block scale)
 // Every 256-value IQ block has an even byte size (50 / 56 / 66 / 74 / 82 / 98 / 110), as do IQ4_NL (18) and Q2_0 (18),
 // so every 16-bit and 32-bit field inside a block is 2-byte aligned.  For gate_up, SPLIT = 8 warps each take one of
@@ -10127,8 +10392,39 @@ void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
 }
 
 
+#ifdef MAYA_USE_HIP
+// (gfx12 / RDNA 4: the hardware's WMMA kernels for a verify window's grouped experts and dense tiles - the GPU, once)
+static bool gfx12_wmma_gpu() {
+    static const bool ok = [] {
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+        return std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+    }();
+    return ok;
+}
+static int g_q8_tile_force = -1, g_block_wmma_force = -1;
+static bool g_block_wmma_allowed = false;
+#endif
+void q8_tile_force(int mode) {
+#ifdef MAYA_USE_HIP
+    g_q8_tile_force = mode;
+#else
+    (void) mode;
+#endif
+}
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s) {
+#ifdef MAYA_USE_HIP
+    // (IK2_Q8_TILE_WMMA=0: q8_mma_tile on gfx12 too)
+    static const bool wm = !(getenv("IK2_Q8_TILE_WMMA") && !std::atoi(getenv("IK2_Q8_TILE_WMMA")));
+    if ((g_q8_tile_force < 0 ? wm : g_q8_tile_force > 0) && gfx12_wmma_gpu() && K % 32 == 0 &&
+        !(((uintptr_t) q | (uintptr_t) x) & 15)) {
+        q8_wmma_tile_kernel<8><<<dim3((N + 15) / 16, (T + 15) / 16), 256, 0, s>>>(q, d, N, K, x, T, y, ldy);
+        check("q8_wmma_tile");
+        return;
+    }
+#endif
     need_class(75, "q8_tile");
     q8_mma_tile<4><<<dim3((N + 15) / 16, (T + 7) / 8), 128, 0, s>>>(q, d, N, K, x, T, y, ldy);
     check("q8_mma_tile");
@@ -10250,10 +10546,42 @@ void group_route(const int* top, const float* w, int S, int K, const uint8_t* co
     group_route_kernel<<<1, 64, 0, s>>>(top, w, S, K, tab, sg_t, su_t, sd_t, blob, n, tok, row, sg, su, wt, inv);
     check("group_route");
 }
+void experts_block_wmma_allow(bool on) {
+#ifdef MAYA_USE_HIP
+    g_block_wmma_allowed = on;
+#else
+    (void) on;
+#endif
+}
+void experts_block_wmma_force(int mode) {
+#ifdef MAYA_USE_HIP
+    g_block_wmma_force = mode;
+#else
+    (void) mode;
+#endif
+}
+// a window's grouped experts on gfx12's WMMA: only where the window need not be the token path's to the bit
+// (IK2_BLOCK_EXACT=0, experts_block_wmma_allow); IK2_BLOCK_WMMA=0: the m16n8k16 kernels there too
+static bool block_wmma() {
+#ifdef MAYA_USE_HIP
+    static const bool env = !(getenv("IK2_BLOCK_WMMA") && !std::atoi(getenv("IK2_BLOCK_WMMA")));
+    return (g_block_wmma_force < 0 ? g_block_wmma_allowed && env : g_block_wmma_force > 0) && gfx12_wmma_gpu();
+#else
+    return false;
+#endif
+}
 void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
                       size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su, float gcap,
                       float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP
+    if (block_wmma()) {
+        experts_block_gu_wmma_kernel<8><<<dim3((unsigned) (F / 8), (unsigned) G), 256, 0, s>>>(
+            blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
+        check("experts_block_gu (WMMA)");
+        return;
+    }
+#endif
     if (arch_class() == 70) {   // (Volta: mma.m8n8k4, the one-token kernel's rows, splits and sums)
         const dim3 gv((unsigned) (F / 8), (unsigned) G);
         if (T <= 4) experts_block_gu_v70_kernel<8, 1><<<gv, 256, 0, s>>>(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
@@ -10270,6 +10598,14 @@ void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, 
 void experts_block_down(const uint8_t* const* blob, const int* n, const int* row, int G, size_t off_down, int C,
                         int F, const uint16_t* h, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP
+    if (block_wmma()) {
+        experts_block_down_wmma_kernel<4><<<dim3((unsigned) (C / 16), (unsigned) G), 128, 0, s>>>(blob, n, row, off_down,
+                                                                                                C, F, h, y);
+        check("experts_block_down (WMMA)");
+        return;
+    }
+#endif
     if (arch_class() == 70) {
         experts_block_down_v70_kernel<4><<<dim3((unsigned) (C / 16), (unsigned) G), 128, 0, s>>>(blob, n, row, off_down,
                                                                                                  C, F, h, y);
@@ -10322,6 +10658,14 @@ void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* to
                          size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su,
                          float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP
+    if (block_wmma()) {
+        experts_block_q8_wmma_kernel<true, 8><<<dim3((unsigned) (F / 8), (unsigned) G), 256, 0, s>>>(
+            blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h, nullptr);
+        check("experts_block_gu_q8 (WMMA)");
+        return;
+    }
+#endif
     need_class(75, "experts_block_gu_q8");
     const dim3 g((unsigned) (F / 8), (unsigned) G);
     if (T <= 4) experts_block_gu_q8_kernel<8, 1><<<g, 256, 0, s>>>(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
@@ -10331,6 +10675,14 @@ void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* to
 void experts_block_down_q8(const uint8_t* const* blob, const int* n, const int* row, int G, size_t off_down, int C,
                            int F, const uint16_t* h, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP
+    if (block_wmma()) {
+        experts_block_q8_wmma_kernel<false, 4><<<dim3((unsigned) (C / 16), (unsigned) G), 128, 0, s>>>(
+            blob, n, nullptr, row, off_down, C, F, h, nullptr, nullptr, 0.0f, 0.0f, nullptr, y);
+        check("experts_block_down_q8 (WMMA)");
+        return;
+    }
+#endif
     need_class(75, "experts_block_down_q8");
     experts_block_down_q8_kernel<4><<<dim3((unsigned) (C / 16), (unsigned) G), 128, 0, s>>>(blob, n, row, off_down, C,
                                                                                             F, h, y);

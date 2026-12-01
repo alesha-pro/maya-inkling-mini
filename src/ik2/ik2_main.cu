@@ -4789,6 +4789,140 @@ void block_rollback(int n) {
     k::rollback_block(g_blk.recs, g_blk.n_recs, n, g_s);
 }
 
+// IK2_BLOCK_SELFTEST=1 (AMD gfx12): a window's grouped experts on the model's own weights, random routing of
+// T = 1 .. 8 tokens through every NVFP4 and Q8_0 layer - the WMMA kernels against the m16n8k16 ones - and both
+// kernels' times a launch at T = 1, 4 and 8.  Prints and returns.
+void block_selftest(Model& M) {
+    const Config& c = M.c;
+    const int C = c.C, F = c.F, K = c.K, E = c.E, SM = kBlockMax * K;
+    std::mt19937 rng(20261130);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    auto dz = [](size_t bytes) { void* p = nullptr; CU(cudaMalloc(&p, bytes)); CU(cudaMemset(p, 0, bytes)); return p; };
+    int* top = (int*) dz(SM * 4);
+    float* wv = (float*) dz(SM * 4);
+    const uint8_t** blob = (const uint8_t**) dz(SM * 8);
+    int *n = (int*) dz(SM * 4), *tok = (int*) dz((size_t) SM * k::kGroupMax * 4),
+        *row = (int*) dz((size_t) SM * k::kGroupMax * 4), *inv = (int*) dz(SM * 4);
+    float *sg = (float*) dz(SM * 4), *su = (float*) dz(SM * 4), *wt = (float*) dz(SM * 4);
+    float* x = (float*) dz((size_t) kBlockMax * C * 4);
+    uint16_t* limbs = (uint16_t*) dz((size_t) kBlockMax * 2 * C * 2);
+    uint16_t *h_old = (uint16_t*) dz((size_t) SM * F * 2), *h_new = (uint16_t*) dz((size_t) SM * F * 2);
+    float *y_old = (float*) dz((size_t) SM * C * 4), *y_new = (float*) dz((size_t) SM * C * 4);
+    cudaEvent_t e0, e1;
+    CU(cudaEventCreate(&e0));
+    CU(cudaEventCreate(&e1));
+    struct Worst { double abs = 0, rel = 0; long diff = 0, tot = 0; bool finite = true; };
+    Worst wg[2][kBlockMax + 1], wd[2][kBlockMax + 1];
+    auto h16 = [](const uint16_t* d, size_t cnt) {
+        std::vector<uint16_t> h(cnt);
+        CU(cudaMemcpy(h.data(), d, cnt * 2, cudaMemcpyDeviceToHost));
+        std::vector<float> f(cnt);
+        for (size_t i = 0; i < cnt; ++i) f[i] = __half2float(__ushort_as_half(h[i]));
+        return f;
+    };
+    auto f32 = [](const float* d, size_t cnt) {
+        std::vector<float> f(cnt);
+        CU(cudaMemcpy(f.data(), d, cnt * 4, cudaMemcpyDeviceToHost));
+        return f;
+    };
+    auto cmp = [](Worst& w, const std::vector<float>& got, const std::vector<float>& want) {
+        double mx = 0;
+        for (float v : want) mx = std::max(mx, (double) std::fabs(v));
+        for (size_t i = 0; i < want.size(); ++i) {
+            const double d = std::fabs((double) got[i] - want[i]);
+            w.diff += got[i] != want[i], ++w.tot;
+            w.finite = w.finite && std::isfinite(got[i]);
+            w.abs = std::max(w.abs, d), w.rel = std::max(w.rel, d / std::max((double) std::fabs(want[i]), 1e-3 * mx));
+        }
+    };
+    double t_gu[2][2][kBlockMax + 1] = {}, t_dn[2][2][kBlockMax + 1] = {}, distinct[2][kBlockMax + 1] = {};
+    int n_layers[2] = {0, 0};
+    for (size_t li = 0; li < M.L.size(); ++li) {
+        Layer& Ly = M.L[li];
+        if (!Ly.tab_blob) continue;
+        const bool nv = k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F);
+        const bool q8 = Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 && Ly.ty[2] == k::kQ8_0 && C % 32 == 0 && F % 32 == 0;
+        if (!nv && !q8) continue;
+        const int kind = nv ? 0 : 1;
+        ++n_layers[kind];
+        const size_t off_up = Ly.eb[0], off_dn = Ly.eb[0] + Ly.eb[1];
+        auto gu = [&](int mode, int S, int T, uint16_t* h) {
+            k::experts_block_wmma_force(mode);
+            if (nv) k::experts_block_gu(blob, n, tok, row, S, T, off_up, C, F, limbs, sg, su, c.gate_cap, c.up_cap, h, g_s);
+            else k::experts_block_gu_q8(blob, n, tok, row, S, T, off_up, C, F, limbs, sg, su, c.gate_cap, c.up_cap, h, g_s);
+        };
+        auto dn = [&](int mode, int S, const uint16_t* h, float* y) {
+            k::experts_block_wmma_force(mode);
+            if (nv) k::experts_block_down(blob, n, row, S, off_dn, C, F, h, y, g_s);
+            else k::experts_block_down_q8(blob, n, row, S, off_dn, C, F, h, y, g_s);
+        };
+        for (int T = 1; T <= kBlockMax; ++T) {
+            const int S = T * K;
+            std::vector<int> toph(S);
+            for (int t = 0; t < T; ++t) {
+                std::vector<int> p(E);
+                for (int e = 0; e < E; ++e) p[e] = e;
+                std::shuffle(p.begin(), p.end(), rng);
+                for (int j = 0; j < K; ++j) toph[t * K + j] = p[j];
+            }
+            std::vector<float> w(S, 1.0f / K), xh((size_t) T * C);
+            for (auto& v : xh) v = nd(rng);
+            CU(cudaMemcpy(top, toph.data(), S * 4, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(wv, w.data(), S * 4, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(x, xh.data(), xh.size() * 4, cudaMemcpyHostToDevice));
+            k::group_route(top, wv, S, K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], blob, n, tok, row, sg,
+                           su, wt, inv, g_s);
+            k::f16_limbs_rows(x, T, C, limbs, g_s);
+            gu(0, S, T, h_old), gu(1, S, T, h_new);
+            dn(0, S, h_old, y_old), dn(1, S, h_old, y_new);   // (both downs from the same h)
+            CU(cudaStreamSynchronize(g_s));
+            cmp(wg[kind][T], h16(h_new, (size_t) S * F), h16(h_old, (size_t) S * F));
+            cmp(wd[kind][T], f32(y_new, (size_t) S * C), f32(y_old, (size_t) S * C));
+            if (T == 1 || T == 4 || T == 8) {   // (20 launches each; a layer's 128 experts are more than the L2)
+                std::vector<int> nh(S);
+                CU(cudaMemcpy(nh.data(), n, S * 4, cudaMemcpyDeviceToHost));
+                for (int v : nh) distinct[kind][T] += v > 0;
+                for (int mode = 0; mode < 2; ++mode) {
+                    float ms = 0;
+                    CU(cudaEventRecord(e0, g_s));
+                    for (int r = 0; r < 20; ++r) gu(mode, S, T, h_new);
+                    CU(cudaEventRecord(e1, g_s));
+                    CU(cudaEventSynchronize(e1));
+                    CU(cudaEventElapsedTime(&ms, e0, e1));
+                    t_gu[kind][mode][T] += ms * 1000.0 / 20;
+                    CU(cudaEventRecord(e0, g_s));
+                    for (int r = 0; r < 20; ++r) dn(mode, S, h_old, y_new);
+                    CU(cudaEventRecord(e1, g_s));
+                    CU(cudaEventSynchronize(e1));
+                    CU(cudaEventElapsedTime(&ms, e0, e1));
+                    t_dn[kind][mode][T] += ms * 1000.0 / 20;
+                }
+            }
+        }
+    }
+    k::experts_block_wmma_force(-1);
+    std::printf("block selftest: %d NVFP4 layers, %d Q8_0 layers (random routing, K = %d of E = %d)\n", n_layers[0],
+                n_layers[1], K, E);
+    bool ok = true;
+    for (int kind = 0; kind < 2; ++kind) {
+        if (!n_layers[kind]) continue;
+        for (int T = 1; T <= kBlockMax; ++T) {
+            const Worst &g = wg[kind][T], &d = wd[kind][T];
+            ok = ok && g.finite && d.finite && g.rel < 1e-2 && d.rel < 1e-2;
+            std::printf("  %s T=%d WMMA vs m16n8k16: gu max abs %.3g rel %.3g (%ld of %ld differ) | down max abs %.3g "
+                        "rel %.3g (%ld of %ld differ)\n", kind ? "Q8_0 " : "NVFP4", T, g.abs, g.rel, g.diff, g.tot,
+                        d.abs, d.rel, d.diff, d.tot);
+        }
+        for (int T : {1, 4, 8})
+            std::printf("  %s T=%d a launch (mean over layers, %.1f experts): gu m16n8k16 %.1f us WMMA %.1f us | down "
+                        "m16n8k16 %.1f us WMMA %.1f us\n", kind ? "Q8_0 " : "NVFP4", T, distinct[kind][T] / n_layers[kind],
+                        t_gu[kind][0][T] / n_layers[kind], t_gu[kind][1][T] / n_layers[kind],
+                        t_dn[kind][0][T] / n_layers[kind], t_dn[kind][1][T] / n_layers[kind]);
+    }
+    std::printf("block selftest: %s\n", ok ? "PASS" : "FAIL");
+    std::fflush(stdout);
+}
+
 
 // ---- --parallel N (the resident path): N conversations, each its own state - a slot: its visits' KV (a full layer's
 // positions [0, ctx / N) of the one buffer, at s ctx / N; a sliding layer its own ring) and short convs' histories.
@@ -7462,6 +7596,7 @@ int main(int argc, char** argv) {
     g_graph = !(getenv("IK2_GRAPH") && !std::atoi(getenv("IK2_GRAPH"))) && !maya::ablcap::on();   // (a fitting run reads each write out on the host)
     g_block = !(getenv("IK2_BLOCK") && !std::atoi(getenv("IK2_BLOCK")));
     g_block_exact = !(getenv("IK2_BLOCK_EXACT") && !std::atoi(getenv("IK2_BLOCK_EXACT")));
+    k::experts_block_wmma_allow(!g_block_exact);   // (AMD gfx12: the tiles' window's experts on the WMMA)
     g_window_check = getenv("IK2_WINDOW_CHECK") ? std::atoi(getenv("IK2_WINDOW_CHECK")) : 0;
     if (g_block_exact && !k::experts_block_exact()) {   // (IK2_EXPERT_MMA_SPLIT* not the defaults: no exact window)
         if (!draft_path.empty())
@@ -9155,6 +9290,11 @@ int main(int argc, char** argv) {
         return v;
     };
 
+    if (getenv("IK2_BLOCK_SELFTEST") && std::atoi(getenv("IK2_BLOCK_SELFTEST"))) {
+        if (!g_fast) die("IK2_BLOCK_SELFTEST: the resident path only (every expert in VRAM)");
+        block_selftest(M);
+        return 0;
+    }
     if (serve) {
         // --serve: requests on stdin, a line each - "GEN max_new temperature top_p seed stop,stop ids,ids,..." - and
         // the answer on stdout as "@TOK id" lines then "@END reason prompt_tokens cached_tokens prompt_s gen_s".  The
@@ -10662,7 +10802,8 @@ int main(int argc, char** argv) {
                     100.0 * agree / std::max<size_t>(1, std::min<size_t>(force.size(), out.size())));
 
     SpecCtl ctl;
-    if ((drafter || g_lookup) && spec_path()) {
+    // (IK2_BLOCK_CHECK=n: the fixed-width loop below, whose first n windows go through both the block path and forward())
+    if ((drafter || g_lookup) && spec_path() && block_check <= 0) {
         // (the resident path: the controller picks plain tokens or a window of the drafter's or the prompt lookup's
         //  drafts; greedy, as the CLI's generation is)
         ctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;

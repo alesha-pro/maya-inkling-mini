@@ -408,8 +408,12 @@ struct MvAlt {
 };
 /// y [T][ldy] = W . x for a planar Q8_0 matrix (q8, d as mv_q8p's) and T <= a few tokens x [T][K] FP16, on the
 /// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).
+/// AMD gfx12 (RDNA 4): the hardware's WMMA in place of the emulated m16n8k16, the scale applied in FP32 after a
+/// block's int8 dot (IK2_Q8_TILE_WMMA=0: the emulated tile there too).
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s);
+/// q8_tile's kernel (tests): -1 IK2_Q8_TILE_WMMA, 0 q8_mma_tile, 1 the gfx12 WMMA tile (where the GPU has it)
+void q8_tile_force(int mode);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
                  const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s);
@@ -663,6 +667,11 @@ void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, 
                       float ucap, uint16_t* h, cudaStream_t s);
 void experts_block_down(const uint8_t* const* blob, const int* n, const int* row, int G, size_t off_down, int C,
                         int F, const uint16_t* h, float* y, cudaStream_t s);
+/// AMD gfx12 (RDNA 4): experts_block_* (and _q8) on the hardware's WMMA, a group's members as the B columns, where
+/// allowed - the window that need not be the token path's to the bit (IK2_BLOCK_EXACT=0); IK2_BLOCK_WMMA=0: the
+/// emulated m16n8k16 kernels.  _force (tests): -1 as allowed, 0 the m16n8k16 kernels, 1 the WMMA ones.
+void experts_block_wmma_allow(bool on);
+void experts_block_wmma_force(int mode);
 /// prep_qkv_r_*_at for the T tokens of a window: q and r rows q_ld and r_ld floats apart (q16 [T][H][D]), the
 /// positions pos [T] on the device; sinks for each token (sink_x [T][sink_k], sink_y [T][H]).
 void prep_qkv_r_fp8_block(float* q, int q_ld, const float* q_clip, const float* k_in, uint8_t* kc, const float* v_in,

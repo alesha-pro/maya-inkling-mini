@@ -370,7 +370,8 @@ where the tensor-core kernels are off - a member at a time, an expert read once 
 are the same with drafting and without it, and sampled ones follow the same distribution. `IK2_WINDOW_CHECK=n`
 compares the first n windows with the one-token path row for row. `IK2_BLOCK_EXACT=0` takes the tensor cores' FP16
 tiles and the window's own attention instead (a few 1e-5 off: greedy answers then differ with drafting on; the
-contributor's figures below were measured that way).
+contributor's figures below were measured that way). On AMD gfx12 (RDNA 4) that window's grouped experts and
+tiles run on the hardware's WMMA instead of the emulated m16n8k16 (`IK2_BLOCK_WMMA`, `IK2_Q8_TILE_WMMA`).
 
 **The prompt lookup** (`src/spec/suffix_drafter`) drafts the tokens that followed the latest earlier copy of the
 text's end - edits, quoted code, repeated lines - with no weights; the same window checks them. `--drafting`: **auto**

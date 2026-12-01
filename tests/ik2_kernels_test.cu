@@ -3733,7 +3733,10 @@ void test_window_launches() {
         int8_t* dq = dev(q);
         uint16_t *dd = dev(d), *dx = dev(x16);
         float* y = dev_n<float>((size_t) T * N);
+        k::q8_tile_force(0);   // (q8_mma_tile: the reference rounds the scaled value to FP16; the gfx12 WMMA tile's
+                               //  check is test_q8_tile_wmma's)
         k::q8_tile(dq, dd, N, K, dx, T, y, N, 0);
+        k::q8_tile_force(-1);
         std::vector<double> want((size_t) T * N);
         for (int t = 0; t < T; ++t)
             for (int r = 0; r < N; ++r) {
@@ -4131,6 +4134,146 @@ void test_experts_iq_mma() {
     }
 }
 
+#ifdef MAYA_USE_HIP
+// AMD gfx12: a window's grouped experts (experts_block_*, NVFP4 and Q8_0) on the WMMA kernels against the m16n8k16
+// ones, random routing of T = 1 .. 8 tokens, K = 8 of E = 12 experts (groups of up to 8 members); and q8_tile's
+// WMMA tile against the exact product (the scale applied in double after the int8 dot), T = 1 .. 17, N not a
+// multiple of 16.
+std::vector<float> h16_vec(const uint16_t* d, size_t n) {
+    const auto h = host(d, n);
+    std::vector<float> f(n);
+    for (size_t i = 0; i < n; ++i) f[i] = h2f_host(h[i]);
+    return f;
+}
+void max_err(const std::vector<float>& got, const std::vector<float>& want, double& abs, double& rel, size_t& diff) {
+    double mx = 0;
+    for (float w : want) mx = std::max(mx, (double) std::fabs(w));
+    abs = rel = 0, diff = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const double d = std::fabs((double) got[i] - want[i]);
+        diff += got[i] != want[i];
+        if (!std::isfinite(got[i])) abs = rel = INFINITY;
+        abs = std::max(abs, d), rel = std::max(rel, d / std::max((double) std::fabs(want[i]), 1e-3 * mx));
+    }
+}
+void test_block_wmma() {
+    constexpr int C = 256, F = 128, E = 12, K = 8;
+    for (int ty : {k::kNVFP4, k::kQ8_0}) {
+        const bool q8 = ty == k::kQ8_0;
+        const size_t mb = (size_t) C * F / k::block_values(ty) * k::block_bytes(ty);
+        auto pool = rand_blocks(ty, (size_t) E * 3 * C * F);
+        if (!q8)
+            for (size_t off = 0; off < pool.size(); off += 36)
+                for (int j = 0; j < 4; ++j) pool[off + j] = (uint8_t) (0x30 + rng() % 0x18);   // (scales ~0.5 .. 8)
+        auto* dpool = dev(pool);
+        std::vector<const uint8_t*> tabh;
+        for (int e = 0; e < E; ++e) tabh.push_back(dpool + 3 * e * mb);
+        auto** tab = dev(tabh);
+        for (int T = 1; T <= 8; ++T) {
+            const int S = T * K;
+            std::vector<int> top(S);
+            for (int t = 0; t < T; ++t) {
+                std::vector<int> p(E);
+                for (int e = 0; e < E; ++e) p[e] = e;
+                std::shuffle(p.begin(), p.end(), rng);
+                for (int j = 0; j < K; ++j) top[t * K + j] = p[j];
+            }
+            auto* dtop = dev(top);
+            auto* dw = dev(std::vector<float>(S, 0.125f));
+            auto sgt = fvec(E), sut = fvec(E);
+            for (auto& v : sgt) v = 1.0f + 0.25f * v;
+            for (auto& v : sut) v = 1.0f + 0.25f * v;
+            auto *dsgt = dev(sgt), *dsut = dev(sut);
+            auto** blob = (const uint8_t**) dev_n<const uint8_t*>(S);
+            auto *n = dev_n<int>(S), *tok = dev_n<int>(S * k::kGroupMax), *row = dev_n<int>(S * k::kGroupMax);
+            auto* inv = dev_n<int>(S);
+            auto *sg = dev_n<float>(S), *su = dev_n<float>(S), *wt = dev_n<float>(S);
+            k::group_route(dtop, dw, S, K, tab, dsgt, dsut, nullptr, blob, n, tok, row, sg, su, wt, inv, 0);
+            auto* x = dev(fvec((size_t) T * C, 2.0f));
+            auto* limbs = dev_n<uint16_t>((size_t) T * 2 * C);
+            k::f16_limbs_rows(x, T, C, limbs, 0);
+            auto *h_old = dev_n<uint16_t>((size_t) S * F), *h_new = dev_n<uint16_t>((size_t) S * F);
+            auto *y_old = dev_n<float>((size_t) S * C), *y_new = dev_n<float>((size_t) S * C);
+            for (int mode = 0; mode < 2; ++mode) {
+                k::experts_block_wmma_force(mode);
+                uint16_t* h = mode ? h_new : h_old;
+                if (q8) k::experts_block_gu_q8(blob, n, tok, row, S, T, mb, C, F, limbs, sg, su, 20, 20, h, 0);
+                else k::experts_block_gu(blob, n, tok, row, S, T, mb, C, F, limbs, sg, su, 20, 20, h, 0);
+            }
+            for (int mode = 0; mode < 2; ++mode) {   // (both downs over the old h: they differ in down alone)
+                k::experts_block_wmma_force(mode);
+                float* y = mode ? y_new : y_old;
+                if (q8) k::experts_block_down_q8(blob, n, row, S, 2 * mb, C, F, h_old, y, 0);
+                else k::experts_block_down(blob, n, row, S, 2 * mb, C, F, h_old, y, 0);
+            }
+            k::experts_block_wmma_force(-1);
+            CU(cudaDeviceSynchronize());
+            double ga, gr, da, dr;
+            size_t gd, dd;
+            max_err(h16_vec(h_new, (size_t) S * F), h16_vec(h_old, (size_t) S * F), ga, gr, gd);
+            max_err(host(y_new, (size_t) S * C), host(y_old, (size_t) S * C), da, dr, dd);
+            std::printf("     block %s T=%d WMMA vs m16n8k16: gu max abs %.3g rel %.3g (%zu differ) | down max abs %.3g "
+                        "rel %.3g (%zu differ)\n", q8 ? "Q8_0 " : "NVFP4", T, ga, gr, gd, da, dr, dd);
+            char what[96];
+            std::snprintf(what, sizeof what, "experts_block WMMA %s gu T=%d", q8 ? "Q8_0" : "NVFP4", T);
+            expect_true(what, gr < 4e-3);   // (FP16 h: a few ulp of 2^-11)
+            std::snprintf(what, sizeof what, "experts_block WMMA %s down T=%d", q8 ? "Q8_0" : "NVFP4", T);
+            expect_true(what, dr < 1e-4);
+            cudaFree(dtop), cudaFree(dw), cudaFree(dsgt), cudaFree(dsut), cudaFree(blob), cudaFree(n), cudaFree(tok);
+            cudaFree(row), cudaFree(inv), cudaFree(sg), cudaFree(su), cudaFree(wt), cudaFree(x), cudaFree(limbs);
+            cudaFree(h_old), cudaFree(h_new), cudaFree(y_old), cudaFree(y_new);
+        }
+        cudaFree(dpool), cudaFree(tab);
+    }
+}
+void test_q8_tile_wmma() {
+    constexpr int N = 45, K = 512;
+    std::vector<int8_t> w(N * K);
+    for (auto& q : w) q = (int8_t) (rng() & 255);
+    std::vector<uint16_t> sc(N * K / 32);
+    for (auto& d : sc) d = f2h_host(0.015625f * std::fabs(frand()) + 1e-3f);
+    auto* dw = dev(w);
+    auto* ds = dev(sc);
+    for (int T : {1, 2, 4, 5, 8, 13, 16, 17}) {
+        std::vector<uint16_t> x(T * K);
+        for (auto& v : x) v = f2h_host(frand());
+        auto* dx = dev(x);
+        auto *y0 = dev_n<float>(T * N), *y1 = dev_n<float>(T * N);
+        k::q8_tile_force(0);
+        k::q8_tile(dw, ds, N, K, dx, T, y0, N, 0);
+        k::q8_tile_force(1);
+        k::q8_tile(dw, ds, N, K, dx, T, y1, N, 0);
+        k::q8_tile_force(-1);
+        std::vector<double> want(T * N);
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < N; ++r) {
+                double a = 0;
+                for (int b = 0; b < K / 32; ++b) {
+                    double bs = 0;
+                    for (int j = 0; j < 32; ++j) bs += (double) w[r * K + b * 32 + j] * h2f_host(x[t * K + b * 32 + j]);
+                    a += bs * h2f_host(sc[r * (K / 32) + b]);
+                }
+                want[t * N + r] = a;
+            }
+        const auto g0 = host(y0, T * N), g1 = host(y1, T * N);
+        double e0 = 0, e1 = 0, mx = 0;
+        for (double v : want) mx = std::max(mx, std::fabs(v));
+        for (int i = 0; i < T * N; ++i) e0 = std::max(e0, std::fabs(g0[i] - want[i])), e1 = std::max(e1, std::fabs(g1[i] - want[i]));
+        std::printf("     q8_tile T=%d: max |err| q8_mma_tile %.3g WMMA %.3g (max |y| %.3g)\n", T, e0, e1, mx);
+        char what[64];
+        std::snprintf(what, sizeof what, "q8_tile WMMA T=%d", T);
+        expect(what, g1, want, 1e-5, 1e-5 * mx);
+        cudaFree(dx), cudaFree(y0), cudaFree(y1);
+    }
+    cudaFree(dw), cudaFree(ds);
+}
+bool gfx12_gpu() {
+    cudaDeviceProp p{};
+    CU(cudaGetDeviceProperties(&p, 0));
+    return std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+}
+#endif
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
@@ -4146,6 +4289,13 @@ int main() {
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
         return g_fail ? 1 : 0;
     }
+#ifdef MAYA_USE_HIP
+    if (getenv("IK2_TEST_BLOCK_WMMA_ONLY")) {   // (AMD gfx12: the window's WMMA experts and tile alone)
+        if (gfx12_gpu()) test_block_wmma(), test_q8_tile_wmma();
+        std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (getenv("IK2_TEST_IQ_ONLY")) {
         test_experts_iq_mma();
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
@@ -4186,6 +4336,10 @@ int main() {
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
     test_repack_q8p();
     test_experts_iq_mma();
+#ifdef MAYA_USE_HIP
+    if (gfx12_gpu()) test_block_wmma(), test_q8_tile_wmma();   // (last: the shared rng's draws of the others unchanged)
+    else std::printf("--   experts_block / q8_tile WMMA: gfx12 only\n");
+#endif
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
